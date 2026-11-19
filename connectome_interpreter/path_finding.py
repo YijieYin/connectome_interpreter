@@ -186,123 +186,76 @@ def find_paths_of_length(
 
     assert len(inidx) > 0, "inidx must not be empty"
     assert len(outidx) > 0, "outidx must not be empty"
+    assert target_layer_number >= 1, "target_layer_number must be >= 1"
 
     if isinstance(edgelist, pd.DataFrame):
-        # if edgelist is a DataFrame, convert it to a sparse matrix
         if not all(col in edgelist.columns for col in ["pre", "post", "weight"]):
             raise ValueError(
                 "edgelist DataFrame must contain 'pre', 'post', and 'weight' columns."
             )
-    elif isinstance(edgelist, spmatrix):
-        edgelist = edgelist.tocoo()
-        edgelist = pd.DataFrame(
-            data={
-                "pre": edgelist.row,
-                "post": edgelist.col,
-                "weight": edgelist.data,
-            }
+        # map node ids to integer positions, to search paths with sparse matrices
+        n_edges = len(edgelist)
+        codes, ids = pd.factorize(pd.concat([edgelist["pre"], edgelist["post"]]))
+        mat = csr_matrix(
+            (np.ones(n_edges, dtype=np.float32), (codes[:n_edges], codes[n_edges:])),
+            shape=(len(ids), len(ids)),
         )
+        inpos, outpos = ids.get_indexer(inidx), ids.get_indexer(outidx)
+        inpos, outpos = inpos[inpos >= 0], outpos[outpos >= 0]
+    elif isinstance(edgelist, spmatrix):
+        mat = edgelist.tocsr()
+        inpos, outpos = inidx.astype(np.int64), outidx.astype(np.int64)
     else:
         raise TypeError("edgelist must be a pandas DataFrame or a scipy sparse matrix.")
 
-    assert target_layer_number >= 1, "target_layer_number must be >= 1"
-    if target_layer_number == 1:
-        # if target_layer_number is 1, we just return the direct connections
-        el = edgelist[
-            (edgelist["pre"].isin(inidx)) & (edgelist["post"].isin(outidx))
-        ].copy()
-        if el.empty:
-            return None
-        el.loc[:, ["layer"]] = 1
-        return el
+    # neurons in layer l are those reachable in l steps from inidx, and reaching
+    # outidx in the remaining steps. Binary structure shares the index arrays (stored
+    # zeros count as edges).
+    struct = csr_matrix(
+        (np.ones(mat.nnz, dtype=np.float32), mat.indices, mat.indptr), shape=mat.shape
+    )
+    struct_t = struct.T.tocsr()
 
-    # first find the middle layer:
-    if target_layer_number % 2 == 0:
-        # when target_layer_number == 2, the middle layer is 1
-        middle_layer = target_layer_number // 2
-    else:
-        # when target_layer_number == 3, the middle layer is 2
-        middle_layer = (target_layer_number + 1) // 2
-
-    # list of empty lists, of length target_layer_number+1
-    layer_indices = [[] for _ in range(target_layer_number + 1)]
-    # first one is inidx
-    layer_indices[0] = inidx
-    # last one is outidx
-    layer_indices[-1] = outidx
-
-    # first go from inidx to middle layer
-    for layer in range(1, middle_layer + 1):
-        layer_indices[layer] = list(
-            edgelist[edgelist["pre"].isin(layer_indices[layer - 1])]["post"].unique()
-        )
+    fwd = [np.zeros(mat.shape[0], dtype=bool)]
+    fwd[0][inpos] = True
+    for _ in range(target_layer_number):
+        fwd.append(struct_t @ fwd[-1].astype(np.float32) > 0)
+    bwd = np.zeros(mat.shape[1], dtype=bool)
+    bwd[outpos] = True
+    layer_indices = [None] * (target_layer_number + 1)
+    for layer in range(target_layer_number, -1, -1):
+        layer_indices[layer] = np.flatnonzero(fwd[layer] & bwd)
         if len(layer_indices[layer]) == 0:
             if not quiet:
                 print(f"No neurons found in layer {layer}. Returning None.")
             return None
-    # then go from outidx to middle layer
-    # stopping at the layer after middle_layer
-    # when target_layer_number is 2 or 3, this is skipped
-    # when target_layer_number == 4:
-    for layer in range(target_layer_number - 1, middle_layer, -1):  # layer is 3
-        layer_indices[layer] = list(
-            edgelist[edgelist["post"].isin(layer_indices[layer + 1])]["pre"].unique()
-        )
-        if len(layer_indices[layer]) == 0:
-            if not quiet:
-                print(f"No neurons found in layer {layer}. Returning None.")
-            return None
+        bwd = struct @ bwd.astype(np.float32) > 0
 
-    # link middle layer with the one after
-    el = edgelist[
-        (edgelist["pre"].isin(layer_indices[middle_layer]))
-        & (edgelist["post"].isin(layer_indices[middle_layer + 1]))
-    ]
-    layer_indices[middle_layer] = el["pre"].unique()
-    layer_indices[middle_layer + 1] = el["post"].unique()
-    if (
-        len(layer_indices[middle_layer]) == 0
-        or len(layer_indices[middle_layer + 1]) == 0
-    ):
-        if not quiet:
-            print(
-                f"No neurons found in layer {middle_layer} or {middle_layer + 1}. Returning None."
-            )
-        return None
-
-    # now go from middle layer to the first layer
-    for layer in range(middle_layer - 1, -1, -1):
-        el = edgelist[
-            edgelist["pre"].isin(layer_indices[layer])
-            & edgelist["post"].isin(layer_indices[layer + 1])
-        ]
-        layer_indices[layer] = el["pre"].unique()
-        if len(layer_indices[layer]) == 0:
-            if not quiet:
-                print(f"No neurons found in layer {layer}. Returning None.")
-            return None
-    # now go from middle layer to the last layer
-    for layer in range(middle_layer + 1, target_layer_number):
-        el = edgelist[
-            edgelist["pre"].isin(layer_indices[layer - 1])
-            & edgelist["post"].isin(layer_indices[layer])
-        ]
-        layer_indices[layer] = el["post"].unique()
-        if len(layer_indices[layer]) == 0:
-            if not quiet:
-                print(f"No neurons found in layer {layer}. Returning None.")
-            return None
-
-    # add the weights
     path = []
     for layer in range(target_layer_number):
-        el = edgelist[
-            (edgelist["pre"].isin(layer_indices[layer]))
-            & (edgelist["post"].isin(layer_indices[layer + 1]))
-        ]
-        el.loc[:, ["layer"]] = layer + 1
-        path.append(el)
-    return pd.concat(path, ignore_index=True)
+        rows, cols = layer_indices[layer], layer_indices[layer + 1]
+        sub = mat[rows][:, cols].tocoo()
+        path.append(
+            pd.DataFrame(
+                {
+                    "pre": rows[sub.row],
+                    "post": cols[sub.col],
+                    "weight": sub.data,
+                    "layer": layer + 1,
+                }
+            )
+        )
+    path = pd.concat(path, ignore_index=True)
+
+    if isinstance(edgelist, pd.DataFrame):
+        # map positions back to node ids; take weights and any other columns from
+        # the original edgelist
+        path["pre"] = ids[path["pre"]].to_numpy()
+        path["post"] = ids[path["post"]].to_numpy()
+        edgelist = edgelist.drop(columns="layer", errors="ignore")
+        path = path[["pre", "post", "layer"]].merge(edgelist, on=["pre", "post"])
+        path = path[list(edgelist.columns) + ["layer"]]
+    return path
 
 
 def enumerate_paths(
@@ -1606,6 +1559,8 @@ def el_within_n_steps(
 
     inidx = to_nparray(inidx)
     outidx = to_nparray(outidx)
+    if isinstance(inprop, spmatrix):
+        inprop = inprop.tocsr()  # convert once, not once per path length
 
     all_paths = []
     raw_el = []
