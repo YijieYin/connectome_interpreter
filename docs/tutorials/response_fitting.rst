@@ -33,6 +33,8 @@ Fluorescence is in arbitrary units (e.g. :math:`\Delta F/F`), with a baseline an
 
 If the model's activity shrank towards 0, a large enough :math:`a` could still blow it up to match the data. A penalty on large :math:`a` prevents this.
 
+With several stimuli (one trial each, i.e. one ``batch`` each in the targets), each cell type gets one :math:`a` and :math:`b` across all of them, so the relative amplitudes of its responses to different stimuli still count. Not every cell type needs to be recorded with every stimulus. Validation trials are scored with the :math:`a` and :math:`b` fitted on the training trials. Response amplitudes are not compared across cell types.
+
 .. note::
     Because amplitude is no longer judged, whether a neuron operates in the steep or the saturating part of its activation curve is only constrained by the *shape* of the response (e.g. a response that grows less and less with stronger stimuli). If the data show no saturation, the fitted model's saturation is arbitrary and should not be interpreted.
 
@@ -76,6 +78,8 @@ This comparable state is the model's **steady state**: the activity it settles t
     )
 
 If the real gap between presentations was too short for activity to settle, append the gap to the priming input and leave out ``settle_input``.
+
+With several stimuli (one trial each), prime each trial with its own stimulus and return the steady states stacked, one row per trial (e.g. ``torch.stack([primed_start(model, p, s) for p, s in ...])``); ``train_model`` splits them between training and validation trials.
 
 In both cases the steady state depends on the parameters being fitted (more excitable neurons settle higher), so :py:func:`make_initial_state_fn` makes :py:func:`~connectome_interpreter.activation_maximisation.train_model` recalculate it at every training step. It is computed without gradients, so each update adjusts the parameters to change the response *given the current steady state*, although that state also changes with the parameters. This saves the memory and time of backpropagating through the priming and settling steps, which matters at connectome scale.
 

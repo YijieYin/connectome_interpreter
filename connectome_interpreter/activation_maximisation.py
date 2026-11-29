@@ -2,6 +2,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple, Union
 import contextlib
+import inspect
 
 import numpy as np
 import numpy.typing as npt
@@ -2239,6 +2240,12 @@ def train_model(
         activation_loss_fn (str or callable, optional): Loss function for activations.
             Either "mae", "mse" (default), or a callable with signature fn(pred:
             torch.Tensor, target: torch.Tensor) -> torch.Tensor returning a scalar loss.
+            If the callable also accepts a ``batch_indices`` keyword, it receives
+            the batches (indices into ``inputs``) in ``pred`` and ``target``, in
+            order: the training batches in the training pass and the validation
+            batches in the validation pass (e.g.
+            ``response_fitting.make_affine_readout_loss``). Passing
+            ``batch_indices`` was added by Claude Opus 5.5.
         initial_state (torch.Tensor or callable, optional): Initial full-network
             state for each batch. Shape can be (nodes,), (batch, nodes), or
             (nodes, batch). Sensory nodes are still overwritten by the first
@@ -2349,9 +2356,28 @@ def train_model(
                 f"Unknown activation_loss_fn '{activation_loss_fn}'. "
                 f"Use one of {list(loss_fns)} or pass a callable."
             )
-        loss_fn = loss_fns[activation_loss_fn]
+        string_loss = loss_fns[activation_loss_fn]
+
+        def loss_fn(pred, tgt, batch_indices):
+            return string_loss(pred, tgt)
+
     elif callable(activation_loss_fn):
         loss_fn = activation_loss_fn
+        try:
+            loss_params = inspect.signature(activation_loss_fn).parameters.values()
+        except (TypeError, ValueError):  # e.g. some builtins have no signature
+            loss_params = []
+        # only an explicit parameter: torch loss modules show a generic **kwargs
+        if any(p.name == "batch_indices" for p in loss_params):
+
+            def loss_fn(pred, tgt, batch_indices):
+                return activation_loss_fn(pred, tgt, batch_indices=batch_indices)
+
+        else:
+
+            def loss_fn(pred, tgt, batch_indices):
+                return activation_loss_fn(pred, tgt)
+
     else:
         raise TypeError(
             "activation_loss_fn must be a string or callable, "
@@ -2553,7 +2579,11 @@ def train_model(
                 ]
             else:
                 actual = outputs[batch_idx_out, neuron_idx_out, :].mean(dim=-1)
-            activation_loss = loss_fn(actual, target_vals.to(output_device))
+            activation_loss = loss_fn(
+                actual,
+                target_vals.to(output_device),
+                batch_indices=[int(b) for b in train_indices],
+            )
 
             # regularization loss
             param_reg_loss = 0
@@ -2647,7 +2677,9 @@ def train_model(
                             batch_idx_val_out, neuron_idx_val_out, :
                         ].mean(dim=-1)
                     val_activation_loss = loss_fn(
-                        actual, target_vals_val.to(val_output_device)
+                        actual,
+                        target_vals_val.to(val_output_device),
+                        batch_indices=[int(b) for b in val_indices],
                     )
                     if wandb:
                         wandb.log({"val_activation_loss": val_activation_loss.item()})

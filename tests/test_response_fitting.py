@@ -1030,6 +1030,12 @@ def _flat_target_vector(targets):
     return torch.as_tensor(order["value"].to_numpy(), dtype=torch.float32)
 
 
+def _flat_targets(targets, batch_indices):
+    """The target values of ``batch_indices`` in train_model's flat order."""
+    flat = rf._targets_for_batches(targets, batch_indices)
+    return torch.as_tensor(flat["value"].to_numpy(), dtype=torch.float32)
+
+
 class TestMakeAffineReadoutLoss(unittest.TestCase):
     def test_zero_loss_for_affinely_related_prediction(self):
         _, targets, windows = _toy_targets()
@@ -1105,14 +1111,56 @@ class TestMakeAffineReadoutLoss(unittest.TestCase):
             torch.allclose(normed_fn(pred, target), plain_fn(pred, target), atol=1e-7)
         )
 
-    def test_multi_batch_targets_rejected(self):
+    def test_one_readout_per_channel_across_batches(self):
         _, targets, _ = _toy_targets()
-        shifted = targets.copy()
-        shifted["batch"] = 1
-        with self.assertRaisesRegex(ValueError, "single-batch"):
-            rf.make_affine_readout_loss(
-                pd.concat([targets, shifted]), layer_ids=[1, 2]
-            )
+        second = targets.assign(batch=1, value=0.5 * targets["value"])
+        both = pd.concat([targets, second], ignore_index=True)
+        loss_fn = rf.make_affine_readout_loss(
+            both, layer_ids=[1, 2], ridge=0.0, scale_reg_weight=0.0
+        )
+        target = _flat_targets(both, [0, 1])
+        is_b1 = torch.as_tensor(
+            rf._targets_for_batches(both, [0, 1])["batch"].to_numpy() == 1
+        )
+        # one affine map for both batches: perfect fit
+        self.assertLess(float(loss_fn(2.0 * target + 3.0, target)), 1e-10)
+        # batch 1 needs a different scale: one readout per channel cannot fit it
+        pred = torch.where(is_b1, 2.0 * target, target)
+        self.assertGreater(float(loss_fn(pred, target)), 1e-3)
+
+    def test_calls_without_gradients_reuse_the_training_readout(self):
+        _, targets, _ = _toy_targets()
+        second = targets.assign(batch=1)
+        both = pd.concat([targets, second], ignore_index=True)
+        kwargs = dict(layer_ids=[1, 2], ridge=0.0, scale_reg_weight=0.0)
+        loss_fn = rf.make_affine_readout_loss(both, **kwargs)
+        t0, t1 = _flat_targets(both, [0]), _flat_targets(both, [1])
+        loss_fn(2.0 * t0 + 3.0, t0, batch_indices=[0])  # training: fits a=0.5
+        with torch.no_grad():  # validation: data = pred, so a refit would be exact
+            val = loss_fn(t1.clone(), t1, batch_indices=[1])
+            fresh = rf.make_affine_readout_loss(both, **kwargs)
+            refit = fresh(t1.clone(), t1, batch_indices=[1])
+        self.assertLess(float(refit), 1e-10)
+        self.assertGreater(float(val), 1e-3)
+
+    def test_batch_missing_a_channel_is_scored_on_the_rest(self):
+        _, targets, _ = _toy_targets()
+        second = targets[targets["neuron_idx"] == 1].assign(batch=1)
+        both = pd.concat([targets, second], ignore_index=True)
+        loss_fn = rf.make_affine_readout_loss(
+            both, layer_ids=[1, 2], ridge=0.0, scale_reg_weight=0.0
+        )
+        t1 = _flat_targets(both, [1])
+        # only channel 1 is in batch 1: the loss is that channel's alone
+        only_1 = rf.make_affine_readout_loss(
+            second, layer_ids=[1], ridge=0.0, scale_reg_weight=0.0
+        )
+        pred = torch.sin(torch.arange(len(t1)) * 1.0)
+        self.assertTrue(
+            torch.allclose(loss_fn(pred, t1, batch_indices=[1]), only_1(pred, t1))
+        )
+        target = _flat_targets(both, [0, 1])
+        self.assertLess(float(loss_fn(2.0 * target + 3.0, target)), 1e-10)
 
     def test_unknown_layer_id_rejected(self):
         _, targets, _ = _toy_targets()
@@ -1344,3 +1392,37 @@ class TestTrainModelIntegration(unittest.TestCase):
         # one recorded entry per epoch for every component
         for key, values in loss_fn.components.items():
             self.assertEqual(len(values), 2, key)
+
+    def test_train_model_passes_batch_indices(self):
+        torch.manual_seed(0)
+        model = _mln_pairwise(activation_function=tanh_relu_activation, num_layers=20)
+        stim = np.full(20, 0.3, dtype=np.float32)
+        stim[5:] = 0.6
+        inputs = torch.cat([_input_tensor(stim), _input_tensor(0.5 * stim)])
+        rng = np.random.RandomState(0)
+        frames = [
+            rf.build_raw_window_targets(
+                {"A": rng.rand(20).astype(np.float32),
+                 "B": rng.rand(20).astype(np.float32)},
+                [5], 8, node_index={"A": 1, "B": 2},
+            ).assign(batch=b)
+            for b in (0, 1)
+        ]
+        targets = pd.concat(frames, ignore_index=True)
+        loss_fn = rf.make_affine_readout_loss(targets, layer_ids=[1, 2])
+        calls = []
+
+        def spy(pred, target, batch_indices):
+            calls.append((torch.is_grad_enabled(), list(batch_indices)))
+            return loss_fn(pred, target, batch_indices=batch_indices)
+
+        _, history, *_, train_idx, val_idx = cin.train_model(
+            model, inputs, targets,
+            num_epochs=2, learning_rate=1e-3, train_fraction=0.5,
+            checkpoint_steps=0, activation_loss_fn=spy, wandb=False,
+        )
+        train_b, val_b = [int(b) for b in train_idx], [int(b) for b in val_idx]
+        self.assertEqual(sorted(train_b + val_b), [0, 1])
+        self.assertEqual(calls, [(True, train_b), (False, val_b)] * 2)
+        for value in history["val_loss"]:
+            self.assertTrue(np.isfinite(value))

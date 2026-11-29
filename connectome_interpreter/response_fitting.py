@@ -875,22 +875,32 @@ def make_affine_readout_loss(
     Build a loss for ``train_model(activation_loss_fn=...)`` that compares the
     model to the targets up to a scale and offset per channel.
 
-    In every evaluation, each channel's model output is mapped to the target
-    with ``affine_readout_solve()`` before computing the mean squared error, so
-    the model does not need to match the units of the data. A penalty on the
+    Each channel's model output is mapped to the target with
+    ``affine_readout_solve()`` before computing the mean squared error, so the
+    model does not need to match the units of the data. A penalty on the
     readout scale stops it from compensating for a vanishing model output.
-    Only single-batch targets (``batch == 0``) are supported.
+
+    A channel has one scale and offset across all the batches (e.g. stimuli)
+    in a call, so the relative amplitudes of its responses to different
+    stimuli are fitted. Calls with gradients enabled (``train_model``'s
+    training pass) fit the readout and store it; calls without gradients
+    (``train_model``'s validation pass) reuse the stored readout, so the
+    validation batches are scored with the readout fitted on the training
+    batches; a channel absent from the training batches gets its own fit. The multi-batch support and readout reuse were written by Claude
+    Opus 5.5.
 
     Args:
         targets (pd.DataFrame): The targets passed to ``train_model``, with
-            columns ``batch``, ``neuron_idx``, ``layer`` and ``value``.
+            columns ``batch``, ``neuron_idx``, ``layer`` and ``value``. A batch
+            need not contain every channel (e.g. not every cell type recorded
+            with every stimulus); a call scores only the channels present.
         layer_ids (sequence of int): The ``neuron_idx`` of each channel: node
             indices, or group ids when fitting with ``target_node_groups``.
         expected_layer_windows (Mapping, optional): ``{layer_id: array}`` of the
-            target windows. If given, the first evaluation checks that each
-            channel's targets have the same mean and standard deviation, which
-            confirms that the channels are matched up correctly. Defaults to
-            None.
+            target windows over all batches. If given, the first evaluation
+            on all batches checks that each channel's targets have the same
+            mean and standard deviation, which confirms that the channels are
+            matched up correctly. Defaults to None.
         ridge (float, optional): See ``affine_readout_solve()``. Defaults to
             1e-4.
         scale_soft_limit (float, optional): Readout scale above which the
@@ -902,7 +912,10 @@ def make_affine_readout_loss(
             amplitude count as much as large ones. Defaults to False.
 
     Returns:
-        callable: ``loss_fn(pred, target)`` returning a scalar tensor. Each
+        callable: ``loss_fn(pred, target, batch_indices=None)`` returning a
+        scalar tensor. ``batch_indices`` are the batches in ``pred`` and
+        ``target``, in order (``train_model`` passes them); None means all
+        batches in increasing order. Each
         call made with gradients enabled (the training call of each
         ``train_model`` epoch) appends the loss components to the lists in
         ``loss_fn.components``: ``"fit_loss"`` (the channel MSE term) and
@@ -911,22 +924,11 @@ def make_affine_readout_loss(
         Opus 5.5.
     """
     layer_ids = [int(i) for i in layer_ids]
-    batches = sorted(set(targets["batch"].tolist()))
-    if batches != [0]:
-        raise ValueError(
-            "make_affine_readout_loss supports single-batch targets "
-            f"(batch == 0 only); got batches {batches}."
-        )
-
-    # the masks pick out each channel's entries in the order train_model
-    # flattens the targets
-    order = _targets_for_batches(targets, [0])
-    flat_neuron_idx = order["neuron_idx"].to_numpy().astype(int)
-    masks = [torch.as_tensor(flat_neuron_idx == lid) for lid in layer_ids]
-    for lid, mask in zip(layer_ids, masks):
-        if not bool(mask.any()):
+    all_batches = tuple(sorted(int(b) for b in set(targets["batch"].tolist())))
+    present = set(targets["neuron_idx"].astype(int))
+    for lid in layer_ids:
+        if lid not in present:
             raise ValueError(f"targets contain no rows with neuron_idx == {lid}.")
-
     moments = None
     if expected_layer_windows is not None:
         moments = []
@@ -937,14 +939,41 @@ def make_affine_readout_loss(
             )
             moments.append((float(t.mean()), float(t.std())))
     order_checked = {"done": moments is None}
+    # channel masks over the flat pred / target vectors of a call, which
+    # train_model orders as _targets_for_batches does
+    mask_cache = {}
+
+    def channel_masks_for(batch_indices):
+        key = (
+            all_batches
+            if batch_indices is None
+            else tuple(int(b) for b in batch_indices)
+        )
+        if key not in mask_cache:
+            unknown = sorted(set(key) - set(all_batches))
+            if unknown:
+                raise ValueError(f"targets contain no rows for batches {unknown}.")
+            flat = _targets_for_batches(targets, list(key))
+            nid = flat["neuron_idx"].to_numpy().astype(int)
+            mask_cache[key] = [torch.as_tensor(nid == lid) for lid in layer_ids]
+        return key, mask_cache[key]
+
+    # the readout of the last call with gradients, reused by calls without
+    readout = {}  # channel position -> (scale, offset)
     components = {
         "fit_loss": [],
         "readout_scale_penalty": [],
     }
 
-    def loss_fn(pred, target):
+    def loss_fn(pred, target, batch_indices=None):
+        key, masks = channel_masks_for(batch_indices)
         channel_masks = [m.to(pred.device) for m in masks]
-        if not order_checked["done"]:
+        if len(channel_masks[0]) != len(pred):
+            raise ValueError(
+                f"pred has {len(pred)} entries, but the targets of batches "
+                f"{list(key)} have {len(channel_masks[0])}."
+            )
+        if not order_checked["done"] and sorted(key) == list(all_batches):
             for mask, (tmean, tstd) in zip(channel_masks, moments):
                 tgt = target[mask]
                 if (
@@ -959,21 +988,30 @@ def make_affine_readout_loss(
                     )
             order_checked["done"] = True
 
+        record = torch.is_grad_enabled()
         mses, scales, target_vars = [], [], []
-        for mask in channel_masks:
+        for k, mask in enumerate(channel_masks):
+            if not bool(mask.any()):  # channel not recorded in these batches
+                continue
             latent = pred[mask]
             tgt = target[mask]
-            scale, offset = affine_readout_solve(latent, tgt, ridge=ridge)
+            if not record and k in readout:
+                scale, offset = (v.to(pred.device) for v in readout[k])
+            else:
+                scale, offset = affine_readout_solve(latent, tgt, ridge=ridge)
+            if record:
+                readout[k] = (scale.detach(), offset.detach())
             mses.append(((scale * latent + offset - tgt) ** 2).mean())
             scales.append(scale)
             target_vars.append(tgt.var(unbiased=False))
+        if not mses:
+            raise ValueError(f"The targets of batches {list(key)} contain no channel.")
         if normalize_by_target_var:
             tvars = torch.stack(target_vars).clamp_min(1e-12)
             weights = tvars.mean() / tvars
             loss = (weights * torch.stack(mses)).mean()
         else:
             loss = torch.stack(mses).mean()
-        record = torch.is_grad_enabled()
         if record:
             components["fit_loss"].append(float(loss.detach()))
         scale_penalty = _readout_scale_penalty(
