@@ -110,4 +110,4 @@ After the fit
 - ``model.node_parameter("slope")`` (or ``"bias"``, ``"tau"``) gives each neuron's fitted value.
 - :py:func:`save_fit` stores the fitted model; :py:func:`rebuild_network` recreates it later.
 
-A worked example on the whole FAFB connectome, and on a small circuit, is in section 3 of the `modelling notebook <https://colab.research.google.com/drive/1PcwEBaqwtak1YkhHdlrhkmFyMmMwJIVF>`_.
+A worked example on the whole FAFB connectome, and on a small circuit, is in section 4 of the `gradient methods notebook <https://colab.research.google.com/drive/1mmgW5Od2aB6MylfABs5sEZNLrcUK3Ws1>`_.
