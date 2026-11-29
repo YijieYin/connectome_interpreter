@@ -39,7 +39,7 @@ By default, inhibitory input subtracts from the weighted sum. Selected inhibitor
 
 Training 
 ---------
-Since the model is differentiable, its parameters (:math:`\beta`, :math:`I`, :math:`\tau`, and optionally connection weights) can be fit to data with :py:func:`train_model`. Parameter sharing within groups applies during training too, so neurons in the same group end up with the same fitted values. Targets can be full time-series activations, or a single average activation per neuron.
+Since the model is differentiable, its parameters (:math:`\beta`, :math:`I`, :math:`\tau`, and optionally connection weights) can be fit to data with :py:func:`train_model`. Parameter sharing within groups applies during training too, so neurons in the same group end up with the same fitted values. Targets can be full time-series activations, or a single average activation per neuron. For fitting calcium imaging recordings, see :doc:`response_fitting`.
 
 Stimulus constructors 
 ----------------------
