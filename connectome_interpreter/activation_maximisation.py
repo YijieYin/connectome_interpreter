@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Callable, Dict, List, Optional, Tuple, Union
 import contextlib
 import inspect
+import warnings
 
 import numpy as np
 import numpy.typing as npt
@@ -31,6 +32,53 @@ from .utils import (
 # a fixed box is meaningful across edges of any weight. 0 is a safe lower bound
 # because dL/dm = w * dL/dw_eff is nonzero there, so a zeroed edge can recover.
 DEFAULT_SLOPE_BOUNDS = (0.0, 50.0)
+
+# Edges per chunk (times batch size) when accumulating per-edge weight gradients,
+# bounding the temporary (edges, batch) buffers.
+_EDGE_GRAD_CHUNK_ELEMENTS = 2**25
+
+
+class _SparseMatmulCachedTranspose(torch.autograd.Function):
+    """``W @ x`` for a sparse COO ``W``, whose backward uses a precomputed CSR W^T.
+
+    torch.sparse.mm's backward with respect to the dense ``x`` rebuilds the
+    transpose of ``W`` on every call, which dominates the backward pass when
+    the same ``W`` is applied at every time step.
+
+    Args (to ``apply``):
+        values: Values of ``W`` in coalesced (row-major) order. May require grad
+            (pair-mode gains); its gradient is computed per edge.
+        x: Dense (n_cols, batch) input.
+        W: Sparse COO matrix holding ``values.detach()``.
+        Wt: Sparse CSR transpose of ``W``.
+        rows, cols: Indices of ``W``'s nonzeros, aligned with ``values``.
+    """
+
+    @staticmethod
+    def forward(ctx, values, x, W, Wt, rows, cols):
+        if ctx.needs_input_grad[0]:
+            ctx.save_for_backward(x)
+        ctx.Wt, ctx.rows, ctx.cols = Wt, rows, cols
+        return torch.sparse.mm(W, x)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        grad_values = grad_x = None
+        if ctx.needs_input_grad[1]:
+            grad_x = torch.sparse.mm(ctx.Wt, grad_out)
+        if ctx.needs_input_grad[0]:
+            (x,) = ctx.saved_tensors
+            # dL/dW[r, c] = sum_b grad_out[r, b] * x[c, b], at W's nonzeros only
+            rows, cols = ctx.rows, ctx.cols
+            grad_values = torch.empty(
+                rows.numel(), dtype=grad_out.dtype, device=grad_out.device
+            )
+            chunk = max(1, _EDGE_GRAD_CHUNK_ELEMENTS // max(1, grad_out.shape[1]))
+            for s in range(0, rows.numel(), chunk):
+                grad_values[s : s + chunk] = (
+                    grad_out[rows[s : s + chunk]] * x[cols[s : s + chunk]]
+                ).sum(dim=1)
+        return grad_values, grad_x, None, None, None, None
 
 
 @dataclass
@@ -833,11 +881,25 @@ class _NetworkBase(nn.Module):
     def effective_weights(self):
         # Only pair-mode slope folds into the weights. Node-mode slope (None
         # slope_edge_indices) is applied after the matmul in activation_function.
-        edge_param_idx = getattr(self, "slope_edge_indices", None)
-        if self.slope is None or edge_param_idx is None:
+        if self.slope is None or not self.slope_is_pairwise:
             return self.all_weights
+        # all_weights is coalesced at construction and only its values change
+        # here, so the result is coalesced by construction. Declaring that is
+        # worth ~0.7s per forward call on a whole-brain connectome, which an
+        # actual .coalesce() would spend re-sorting indices that are already
+        # sorted. (Requires torch >= 2.1 for the is_coalesced argument.)
+        return torch.sparse_coo_tensor(
+            self.all_weights._indices(),
+            self._pairwise_weight_values(),
+            size=self.all_weights.shape,
+            device=self.all_weights.device,
+            is_coalesced=True,
+        )
 
-        indices = self.all_weights._indices()
+    def _pairwise_weight_values(self) -> torch.Tensor:
+        """Values of ``effective_weights`` in pair mode, aligned with
+        ``all_weights._indices()``."""
+        edge_param_idx = self.slope_edge_indices
         values = self.all_weights._values()
 
         # w_eff = m * w on trainable pairs, w untouched on frozen edges -- always.
@@ -851,19 +913,69 @@ class _NetworkBase(nn.Module):
             multipliers[trainable_edge_mask] = self.effective_slope[
                 edge_param_idx[trainable_edge_mask]
             ].to(values.dtype)
-        new_values = values * multipliers
+        return values * multipliers
 
-        # all_weights is coalesced at construction and only its values change
-        # here, so the result is coalesced by construction. Declaring that is
-        # worth ~0.7s per forward call on a whole-brain connectome, which an
-        # actual .coalesce() would spend re-sorting indices that are already
-        # sorted. (Requires torch >= 2.1 for the is_coalesced argument.)
-        return torch.sparse_coo_tensor(
-            indices,
-            new_values,
-            size=self.all_weights.shape,
-            device=values.device,
+    def _transpose_structure(self):
+        """(rows, cols, perm, crow_t, col_t) of ``all_weights``: its nonzero
+        indices, plus the permutation and CSR index arrays of its transpose.
+
+        Cached; recomputed if ``all_weights`` is replaced or moved. The cache
+        holds the indices tensor itself, so its storage cannot be freed and its
+        address reused by a different matrix.
+        """
+        indices = self.all_weights._indices()
+        cache = getattr(self, "_transpose_cache", None)
+        if (
+            cache is not None
+            and cache[0].data_ptr() == indices.data_ptr()
+            and cache[0].device == indices.device
+            and cache[0].shape == indices.shape
+        ):
+            return cache[1]
+        rows, cols = indices[0], indices[1]
+        n_cols = self.all_weights.shape[1]
+        # all_weights is coalesced (row-major), so a stable sort by column
+        # gives the column-major order, i.e. W^T's row-major order.
+        perm = torch.argsort(cols, stable=True)
+        crow_t = torch.zeros(n_cols + 1, dtype=torch.int64, device=indices.device)
+        crow_t[1:] = torch.cumsum(torch.bincount(cols, minlength=n_cols), dim=0)
+        structure = (rows, cols, perm, crow_t, rows[perm])
+        self._transpose_cache = (indices, structure)
+        return structure
+
+    def _sparse_matmul(self) -> Callable[[torch.Tensor], torch.Tensor]:
+        """Return ``f(x) = effective_weights @ x`` for one forward pass.
+
+        When gradients are enabled, the backward with respect to ``x`` uses a
+        CSR transpose built once here, rather than torch.sparse.mm's backward,
+        which rebuilds the transpose at every time step. Pair-mode gains get
+        their gradient through the per-edge values.
+        """
+        if not torch.is_grad_enabled() or self.all_weights.requires_grad:
+            weights = self.effective_weights
+            return lambda x: torch.sparse.mm(weights, x)
+
+        if self.slope is not None and self.slope_is_pairwise:
+            values = self._pairwise_weight_values()
+        else:
+            values = self.all_weights._values()
+        rows, cols, perm, crow_t, col_t = self._transpose_structure()
+        n_rows, n_cols = self.all_weights.shape
+        detached = values.detach()
+        W = torch.sparse_coo_tensor(
+            self.all_weights._indices(),
+            detached,
+            size=(n_rows, n_cols),
             is_coalesced=True,
+        )
+        with warnings.catch_warnings():
+            # "Sparse CSR tensor support is in beta state"
+            warnings.simplefilter("ignore", UserWarning)
+            Wt = torch.sparse_csr_tensor(
+                crow_t, col_t, detached[perm], size=(n_cols, n_rows)
+            )
+        return lambda x: _SparseMatmulCachedTranspose.apply(
+            values, x, W, Wt, rows, cols
         )
 
     @property
@@ -1297,7 +1409,7 @@ class LinearNetwork(_NetworkBase):
         slopes_full,
         biases_full,
         taus_full,
-        weights,
+        spmm,
     ):
         """Run a chunk of timesteps. For use with gradient checkpointing.
 
@@ -1311,7 +1423,7 @@ class LinearNetwork(_NetworkBase):
         chunk_acts = []
         for alayer in range(start_layer, end_layer):
             x_previous = x
-            x = torch.sparse.mm(weights, x)
+            x = spmm(x)
             x = self.activation_function(
                 x,
                 x_previous=x_previous,
@@ -1412,7 +1524,7 @@ class LinearNetwork(_NetworkBase):
             taus_full = self.effective_tau[self.indices].view(-1, 1)
         else:
             taus_full = None
-        weights = self.effective_weights
+        spmm = self._sparse_matmul()
 
         req_grad = inputs.requires_grad
         _needs_grad = req_grad or any(
@@ -1424,7 +1536,7 @@ class LinearNetwork(_NetworkBase):
         full_input = self._initial_full_input(inputs, initial_state, req_grad)
 
         # ---- Layer 0 ----
-        x = torch.sparse.mm(weights, full_input)
+        x = spmm(full_input)
         x = self.activation_function(
             x,
             x_previous=full_input,
@@ -1462,7 +1574,7 @@ class LinearNetwork(_NetworkBase):
                         slopes_full,
                         biases_full,
                         taus_full,
-                        weights,
+                        spmm,
                         use_reentrant=False,
                     )
                     x = result[0]
@@ -1470,7 +1582,7 @@ class LinearNetwork(_NetworkBase):
             else:
                 for alayer in range(1, self.num_layers):
                     x_previous = x.clone()
-                    x = torch.sparse.mm(weights, x)
+                    x = spmm(x)
                     x = self.activation_function(
                         x,
                         x_previous=x_previous,
@@ -1511,7 +1623,7 @@ class LinearNetwork(_NetworkBase):
                     slopes_full,
                     biases_full,
                     taus_full,
-                    weights,
+                    spmm,
                     use_reentrant=False,
                 )
                 x = result[0]
@@ -1522,7 +1634,7 @@ class LinearNetwork(_NetworkBase):
             acts = [x.t().cpu()]
             for alayer in range(1, self.num_layers):
                 x_previous = x.clone()
-                x = torch.sparse.mm(weights, x)
+                x = spmm(x)
                 x = self.activation_function(
                     x,
                     x_previous=x_previous,
@@ -1808,13 +1920,13 @@ class MultilayeredNetwork(_NetworkBase):
         slopes_full,
         biases_full,
         taus_full,
-        weights,
+        spmm,
     ):
         """Returns flat tuple (x_final, *per_layer_xs), each (neurons, batch)."""
         chunk_acts = []
         for alayer in range(start_layer, end_layer):
             x_previous = x
-            x = torch.sparse.mm(weights, x)
+            x = spmm(x)
             x = self.activation_function(
                 x,
                 x_previous=x_previous,
@@ -1927,7 +2039,7 @@ class MultilayeredNetwork(_NetworkBase):
             taus_full = self.effective_tau[self.indices].view(-1, 1)
         else:
             taus_full = None
-        weights = self.effective_weights
+        spmm = self._sparse_matmul()
 
         req_grad = inputs.requires_grad
         _needs_grad = req_grad or any(
@@ -1939,7 +2051,7 @@ class MultilayeredNetwork(_NetworkBase):
         full_input = self._initial_full_input(inputs, initial_state, req_grad)
 
         # ---- Layer 0 ----
-        x = torch.sparse.mm(weights, full_input)
+        x = spmm(full_input)
         x = self.activation_function(
             x,
             x_previous=full_input,
@@ -1993,7 +2105,7 @@ class MultilayeredNetwork(_NetworkBase):
                         slopes_full,
                         biases_full,
                         taus_full,
-                        weights,
+                        spmm,
                         use_reentrant=False,
                     )
                     x = result[0]
@@ -2001,7 +2113,7 @@ class MultilayeredNetwork(_NetworkBase):
             else:
                 for alayer in range(1, self.num_layers):
                     x_previous = x.clone()
-                    x = torch.sparse.mm(weights, x)
+                    x = spmm(x)
                     x = self.activation_function(
                         x,
                         x_previous=x_previous,
@@ -2058,7 +2170,7 @@ class MultilayeredNetwork(_NetworkBase):
                     slopes_full,
                     biases_full,
                     taus_full,
-                    weights,
+                    spmm,
                     use_reentrant=False,
                 )
                 x = result[0]
@@ -2069,7 +2181,7 @@ class MultilayeredNetwork(_NetworkBase):
             acts = [x.t().cpu()]
             for alayer in range(1, self.num_layers):
                 x_previous = x.clone()
-                x = torch.sparse.mm(weights, x)
+                x = spmm(x)
                 x = self.activation_function(
                     x,
                     x_previous=x_previous,
