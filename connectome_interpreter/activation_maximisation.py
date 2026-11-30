@@ -2377,7 +2377,7 @@ def train_model(
             before the loss is computed. Works for both ``LinearNetwork`` and
             ``MultilayeredNetwork``. Cost scales with the number of groups passed
             here, not with the number of groups in the connectome: the reduction is
-            one indexing kernel per group per forward pass. Defaults to None
+            one gather over all members plus a per-group sum. Defaults to None
             (per-node targets, legacy behavior).
         extra_parameters (list of torch.nn.Parameter, optional): Additional
             trainable parameters that live outside ``model`` (e.g. a luminance
@@ -2530,6 +2530,25 @@ def train_model(
                 f"targets 'neuron_idx' values {sorted(missing)[:5]} are not keys of "
                 "target_node_groups."
             )
+        # All members gathered in one index op (duplicates allowed, so groups
+        # may overlap), then summed per group by segment id. One gather keeps
+        # the backward to a single scatter into the full-size output gradient,
+        # rather than one per group.
+        all_members = torch.cat(group_members)
+        member_group = torch.repeat_interleave(
+            torch.arange(len(group_members)),
+            torch.tensor([m.numel() for m in group_members]),
+        )
+        group_sizes = torch.tensor([m.numel() for m in group_members])
+
+    def group_means(outputs):
+        """(batch, nodes, layers) -> (batch, num_groups, layers) member means."""
+        device = outputs.device
+        gathered = outputs[:, all_members.to(device), :]
+        sums = gathered.new_zeros(
+            (gathered.shape[0], len(group_members), gathered.shape[2])
+        ).index_add_(1, member_group.to(device), gathered)
+        return sums / group_sizes.to(device=device, dtype=sums.dtype).view(1, -1, 1)
 
     if wandb:
         try:
@@ -2674,13 +2693,7 @@ def train_model(
             output_device = outputs.device
             if target_node_groups is not None:
                 # Reduce to per-group means: (batch, num_groups, num_layers).
-                outputs = torch.stack(
-                    [
-                        outputs[:, members.to(output_device), :].mean(dim=1)
-                        for members in group_members
-                    ],
-                    dim=1,
-                )
+                outputs = group_means(outputs)
             batch_idx_out = batch_idx.to(output_device)
             neuron_idx_out = neuron_idx.to(output_device)
             if "layer" in train_targets.columns:
@@ -2767,15 +2780,7 @@ def train_model(
                         val_outputs = output_transform(val_outputs)
                     val_output_device = val_outputs.device
                     if target_node_groups is not None:
-                        val_outputs = torch.stack(
-                            [
-                                val_outputs[:, members.to(val_output_device), :].mean(
-                                    dim=1
-                                )
-                                for members in group_members
-                            ],
-                            dim=1,
-                        )
+                        val_outputs = group_means(val_outputs)
                     batch_idx_val_out = batch_idx_val.to(val_output_device)
                     neuron_idx_val_out = neuron_idx_val.to(val_output_device)
                     if "layer" in val_targets.columns:
