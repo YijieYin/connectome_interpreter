@@ -1082,6 +1082,9 @@ def plot_mollweide_projection(
     hex_moll = np.concatenate((xy, ucl_hex[[hex2_col, hex1_col]].values), axis=1)
     hex_moll = pd.DataFrame(hex_moll, columns=["x", "y", "hex2", "hex1"])
     hex_moll[["hex2", "hex1"]] = hex_moll[["hex2", "hex1"]].astype(int)
+    # One direction per hex: a repeated id pair would make the merge below add
+    # rows, misaligning the coordinates with `vals`.
+    hex_moll = hex_moll.drop_duplicates(subset=["hex1", "hex2"])
 
     # Convert data coordinates to Mollweide
     hex1_id = (coord_array[:, 1] - coord_array[:, 0]) / 2
