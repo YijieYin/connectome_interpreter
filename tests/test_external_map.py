@@ -236,9 +236,7 @@ class TestEyemapDir(unittest.TestCase):
         self.assertAlmostEqual(fig.layout.xaxis.scaleratio, math.sqrt(3))
 
     def test_equal_aspect_off(self):
-        fig = hex_heatmap(
-            self.data, eyemap_dir=str(self.csv_dir), equal_aspect=False
-        )
+        fig = hex_heatmap(self.data, eyemap_dir=str(self.csv_dir), equal_aspect=False)
         self.assertIsNone(fig.layout.xaxis.scaleanchor)
 
 
@@ -294,9 +292,7 @@ class TestAutoFigWidth(unittest.TestCase):
         """The mcns lattice extent must land back on the old 260/206 mm defaults."""
         directory = self._eyemap_spanning(-15, 18, 7, 70, "mcns_extent")
         self.assertEqual(self._width_mm(self._heatmap(directory)), 259)
-        self.assertEqual(
-            self._width_mm(self._heatmap(directory, colorbar=False)), 205
-        )
+        self.assertEqual(self._width_mm(self._heatmap(directory, colorbar=False)), 205)
 
     def test_widens_for_a_two_eye_extent(self):
         directory = self._eyemap_spanning(-38, 38, 7, 71, "two_eye_extent")
@@ -471,9 +467,7 @@ class TestWhichEye(unittest.TestCase):
         for plot_fn in (hex_heatmap, plot_mollweide_projection):
             with self.subTest(plot_fn=plot_fn.__name__):
                 with self.assertRaises(ValueError) as ctx:
-                    plot_fn(
-                        self.binocular_data, eyemap_dir=str(bare), which_eye="both"
-                    )
+                    plot_fn(self.binocular_data, eyemap_dir=str(bare), which_eye="both")
                 message = str(ctx.exception)
                 self.assertIn("hex1b", message)
                 self.assertIn("download_eyemaps", message)

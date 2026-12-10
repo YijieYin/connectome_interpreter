@@ -646,9 +646,7 @@ def hex_heatmap(
     )
     # scaleanchor/scaleratio is what keeps the hexagons regular; see
     # `equal_aspect` in the docstring.
-    hex_aspect = (
-        {"scaleanchor": "y", "scaleratio": _HEX_ASPECT} if equal_aspect else {}
-    )
+    hex_aspect = {"scaleanchor": "y", "scaleratio": _HEX_ASPECT} if equal_aspect else {}
     fig.update_xaxes(
         showgrid=False,
         showticklabels=False,
