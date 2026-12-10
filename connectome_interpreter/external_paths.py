@@ -1,7 +1,9 @@
 # Standard library imports
+import logging
 import numpy as np
 import pandas as pd
 import os
+import warnings
 from matplotlib import pyplot as plt
 from typing import Dict, Union, Optional
 
@@ -19,6 +21,17 @@ from .path_finding import (
 from .compress_paths import effective_conn_from_paths
 
 
+def _drop_navis_reach_warning(record: logging.LogRecord) -> bool:
+    """
+    Logging filter for navis' warning about nodes not traversed with certainty.
+
+    That warning is worded in terms of navis' own summary (`layer_mean`,
+    `max_steps`), which `compute_flow_hitting_time()` does not expose, so it warns
+    in `flow_steps` terms instead.
+    """
+    return "not traversed with certainty" not in record.getMessage()
+
+
 def compute_flow_hitting_time(
     conn_df: Union[pd.DataFrame, spmatrix],
     flow_seed_idx: np.ndarray[int],
@@ -32,23 +45,39 @@ def compute_flow_hitting_time(
     Hitting time is the average number of hops required to reach a cell from a set of seed cells.
     The main algorithm is implemented in the 'navis' library (https://github.com/navis-org/navis).
 
+    The average is conditioned on the cell being reached within ``flow_steps``, as
+    navis' own summary is (navis-org/navis#201). Otherwise a cell reached with
+    probability below 1 would have its hitting time pulled towards 0. Earlier
+    versions did not condition it, so hitting times of such cells were lower;
+    cells reached with certainty are unaffected.
+
     Args:
         conn_df (pd.DataFrame): DataFrame containing the connections with columns 'pre', 'post', and 'weight'.
         flow_seed_idx (np.ndarray): Array of seed cell indices.
-        flow_steps (int): Number of steps for flow calculation.
+        flow_steps (int): Number of steps for flow calculation. A cell that is not
+            reached with certainty within this many steps would sometimes be
+            reached only later, so its hitting time is an underestimate; increase
+            ``flow_steps`` if the warning below names many cells.
         flow_thre (float): Threshold for activation in flow calculation.
         quiet (bool): Whether to suppress output messages.
-        method (str, optional): Passed to navis' `BayesianTraversalModel`:
-            'conditioned' (the corrected model of navis >= 1.12) or 'legacy' (the
-            model of navis < 1.12, to reproduce older results). Needs a navis
-            version whose `BayesianTraversalModel` takes `method`
-            (navis-org/navis#202). Defaults to None, which uses navis' own default
-            and works with any navis version.
+        method (str, optional): Traversal model passed to navis'
+            `BayesianTraversalModel`: 'conditioned' (navis' default since 1.12) or
+            'legacy' (the model of navis < 1.12, to reproduce older results). Needs
+            navis >= 2.0, whose `BayesianTraversalModel` takes `method`
+            (navis-org/navis#202). Defaults to None, which uses the installed
+            navis' own default and works with any navis version. Since hitting
+            times are now conditioned on reach, 'legacy' reproduces older results
+            only for cells reached with certainty.
 
     Returns:
         pd.DataFrame:
             DataFrame with columns 'idx' and 'hitting_time', where 'idx' is the cell
-            index and 'hitting_time' is the computed hitting time.
+            index and 'hitting_time' is the computed hitting time: 0 for seed
+            cells, and ``flow_steps`` for cells that are never reached.
+
+    Warns:
+        UserWarning: When some cells are reached within ``flow_steps`` with
+            probability below 1, so their hitting time is an underestimate.
     """
 
     try:
@@ -62,12 +91,16 @@ def compute_flow_hitting_time(
     if method is not None:
         import inspect
 
-        if "method" not in inspect.signature(BayesianTraversalModel.__init__).parameters:
+        if (
+            "method"
+            not in inspect.signature(BayesianTraversalModel.__init__).parameters
+        ):
             import navis
 
             raise ValueError(
-                f"method={method!r} needs a navis whose BayesianTraversalModel takes "
-                f"`method` (navis-org/navis#202); navis {navis.__version__} does not."
+                f"method={method!r} needs navis >= 2.0, whose BayesianTraversalModel "
+                f"takes `method` (navis-org/navis#202); navis {navis.__version__} is "
+                "installed."
             )
         model_kwargs["method"] = method
 
@@ -104,21 +137,42 @@ def compute_flow_hitting_time(
         **model_kwargs,
     )
 
-    res = model.run()
+    # navis >= 2.0 warns about cells not reached with certainty, in terms of its
+    # summary; we warn about them below instead
+    from navis.models import network_models
 
-    # compute hitting times from cmf (cumulative mass function)
+    navis_logger = getattr(network_models, "logger", logging.getLogger("navis"))
+    navis_logger.addFilter(_drop_navis_reach_warning)
+    try:
+        res = model.run()
+    finally:
+        navis_logger.removeFilter(_drop_navis_reach_warning)
+
+    # compute hitting times from cmf (cumulative mass function): cmf[:, t] is the
+    # probability that a cell has been reached within t hops
     cmf_arr = np.stack(res["cmf"].values)
+    p_reached = cmf_arr[:, -1]
     hitting_prob = np.zeros(cmf_arr.shape)
     hitting_prob[:, 1:] = np.diff(cmf_arr, axis=1)
     hitting_time = np.dot(hitting_prob, np.arange(0, flow_steps + 1))
 
-    # cmf of unreached and seed cell types is 0
-    # change hitting time of unreached cell types to flow_steps
-    idx_unreached = np.where(
-        (hitting_time < 0.1) & (~np.isin(res["node"], flow_seed_idx))
-    )[0]
-    if len(idx_unreached) > 0:
-        hitting_time[idx_unreached] = flow_steps
+    # condition on being reached within flow_steps; seeds have p_reached = 1 and
+    # hitting time 0
+    reached = p_reached > 0
+    hitting_time[reached] /= p_reached[reached]
+    # change hitting time of unreached cells to flow_steps
+    hitting_time[~reached] = flow_steps
+
+    n_uncertain = int(np.sum(reached & ~np.isclose(p_reached, 1.0)))
+    if n_uncertain:
+        warnings.warn(
+            f"{n_uncertain} of {int(reached.sum())} reached cells are not reached "
+            f"with certainty within flow_steps={flow_steps}. Their hitting time is "
+            "conditioned on being reached within flow_steps, so it underestimates "
+            "how far they are from the seeds; consider increasing flow_steps.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     flow_df = pd.DataFrame({"idx": res["node"].values, "hitting_time": hitting_time})
 
@@ -162,17 +216,20 @@ def find_instance_flow(
         flow_seed_groups (list): List of cell groups to be used as seeds for flow
             calculation.
         file_path (str): Path to the directory containing the hitting time data.
+            An existing hitting-time file there is loaded instead of recomputing.
+            Files saved by earlier versions, before hitting times were conditioned
+            on reach, hold unconditioned hitting times (see
+            `compute_flow_hitting_time`); delete them to recompute.
         save_flow (bool): Whether to save the computed hitting time to a CSV file.
             Defaults to True.
         save_prefix (str): Prefix for the saved file names.
-        flow_seed_groups (list): List of cell group to be used as seeds for flow
-            calculation.
         flow_steps (int): Number of steps for flow calculation.
         flow_thre (float): Threshold for flow calculation.
         quiet (bool): Whether to suppress output messages.
         method (str, optional): Traversal model passed to
             `compute_flow_hitting_time` ('conditioned' or 'legacy'; None uses
-            navis' default). Ignored when the hitting-time file already exists.
+            navis' default). When given, it is added to the file names, so runs
+            with different methods neither overwrite nor load each other's files.
 
     Returns:
         pd.DataFrame:
@@ -190,9 +247,11 @@ def find_instance_flow(
             # Running locally
             file_path = "./"
 
-    # load hitting time or compute
+    # load hitting time or compute. Without `method`, keep the names files had
+    # before it existed, so they are still found.
+    method_tag = f"_{method}" if method is not None else ""
     flow_file_name = os.path.join(
-        file_path, f"{save_prefix}{flow_steps}step_{flow_thre}thre_hit.csv"
+        file_path, f"{save_prefix}{flow_steps}step_{flow_thre}thre{method_tag}_hit.csv"
     )
     if os.path.exists(flow_file_name):
         flow_df = pd.read_csv(flow_file_name)
@@ -236,7 +295,8 @@ def find_instance_flow(
         .sort_values("hitting_time")
     )
     flow_type_file_name = os.path.join(
-        file_path, f"{save_prefix}{flow_steps}step_{flow_thre}thre_hit_per_group.csv"
+        file_path,
+        f"{save_prefix}{flow_steps}step_{flow_thre}thre{method_tag}_hit_per_group.csv",
     )
     if not os.path.exists(flow_type_file_name):
         if save_flow:
