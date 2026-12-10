@@ -177,6 +177,7 @@ class TestFlowReach(unittest.TestCase):
         self.assertNotIn(_drop_navis_reach_warning, network_models.logger.filters)
 
 
+@unittest.skipUnless(_navis_available(), "navis not installed")
 class TestFlowMethodUnsupported(unittest.TestCase):
     def test_clear_error_when_navis_lacks_method(self):
         class _OldModel:
