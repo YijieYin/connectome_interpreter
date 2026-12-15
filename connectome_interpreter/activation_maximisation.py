@@ -2315,6 +2315,7 @@ def train_model(
     extra_parameters: Optional[List[torch.nn.Parameter]] = None,
     input_transform: Optional[Callable] = None,
     output_transform: Optional[Callable] = None,
+    restore_best: bool = False,
 ):
     """
     Train the model to approximate the targets, while keeping the model parameter change
@@ -2401,6 +2402,20 @@ def train_model(
             retains a second copy of the full output in the autograd graph: at 139k
             neurons, batch 8 and 750 layers that is ~3 GB on top of the output
             itself. Defaults to None (outputs used as given).
+        restore_best (bool, optional): Whether to return the model (and
+            ``extra_parameters``) with the parameters of the epoch with the lowest
+            loss, instead of those after the last optimizer step. The loss compared
+            is the validation activation loss if there is a validation set, else the
+            total training loss (activation + regularization). The training loss is
+            computed before each optimizer step, so without a validation set the
+            parameters after the very last step are never evaluated and cannot be
+            chosen. Skipped epochs (non-finite loss or gradient) are never chosen;
+            if no epoch has a finite loss, the parameters are left as they are after
+            the last epoch. ``model.activations`` is not recomputed: it still comes
+            from the last epoch. With a callable ``initial_state``, the validation
+            loss uses the state computed at the start of the epoch, i.e. from the
+            parameters before that epoch's step. Defaults to False. Written by
+            Claude Opus 5.5.
 
     Returns:
         tuple: ``(model, history, train_inputs, val_inputs, train_targets,
@@ -2413,6 +2428,11 @@ def train_model(
         index to ``{"steps": <how many steps it was pulled back>, "min_scale":
         <smallest factor applied>}``. It is a summary dict rather than a per-epoch
         list, so pop it before ``pd.DataFrame(history)``.
+
+        With ``restore_best=True``, ``history["best_epoch"]`` is the epoch whose
+        parameters were restored and ``history["best_loss"]`` its loss (both None if
+        no epoch had a finite loss). ``best_epoch`` counts skipped epochs, which the
+        per-epoch lists leave out, so it can differ from the position in those lists.
     """
     if output_transform is not None and not callable(output_transform):
         raise TypeError("output_transform must be callable or None.")
@@ -2595,6 +2615,19 @@ def train_model(
 
         initial_params = [param.clone() for param in trainable_parameters]
 
+        # Only used when restore_best is True
+        best_loss = float("inf")
+        best_epoch = None
+        best_params = None
+
+        def update_best(candidate_loss, epoch):
+            """Snapshot the current parameters if candidate_loss is the lowest."""
+            nonlocal best_loss, best_epoch, best_params
+            if np.isfinite(candidate_loss) and candidate_loss < best_loss:
+                best_loss = candidate_loss
+                best_epoch = epoch
+                best_params = [p.detach().clone() for p in trainable_parameters]
+
         # train validation split
         (
             train_inputs,
@@ -2736,6 +2769,9 @@ def train_model(
                 print(f"[epoch {epoch}] {reason}, skipping step")
                 optimizer.zero_grad()
                 continue
+            # The training loss belongs to the parameters before the step.
+            if restore_best and not has_validation:
+                update_best(loss.item(), epoch)
             # Global gradient-norm clipping is disabled for now: the norm is taken
             # across all parameters jointly, so a large gradient on any one of them
             # shrinks the step for every other. Restore it (per parameter group, or
@@ -2800,6 +2836,10 @@ def train_model(
                     )
                     if wandb:
                         wandb.log({"val_activation_loss": val_activation_loss.item()})
+                # The validation loss belongs to the parameters after the step and
+                # the projections.
+                if restore_best:
+                    update_best(val_activation_loss.item(), epoch)
             else:
                 val_activation_loss = activation_loss.detach()
 
@@ -2825,6 +2865,20 @@ def train_model(
             history["activation_loss"].append(activation_loss.item())
             history["param_reg_loss"].append(param_reg_loss.item())
             history["val_loss"].append(val_activation_loss.item())
+
+        if restore_best:
+            if best_params is not None:
+                with torch.no_grad():
+                    for param, best_param in zip(trainable_parameters, best_params):
+                        param.copy_(best_param)
+                # The starting parameters, the best ones if epoch 0 wins without a
+                # validation set, have not been projected yet.
+                if hasattr(model, "project_parameter_bounds_"):
+                    model.project_parameter_bounds_()
+                if hasattr(model, "project_incoming_budget_"):
+                    model.project_incoming_budget_()
+            history["best_epoch"] = best_epoch
+            history["best_loss"] = best_loss if best_epoch is not None else None
 
     budget_projections = {
         int(node): {

@@ -5120,5 +5120,227 @@ class TestRescaleSlopeUpdatesInTrainModel(unittest.TestCase):
         np.testing.assert_allclose(rescaled, plain / self.scale, rtol=1e-4, atol=1e-7)
 
 
+class TestRestoreBest(unittest.TestCase):
+    """train_model(restore_best=True) returns the parameters of the epoch with the
+    lowest loss. The learning rate is high enough for the loss to rise again."""
+
+    param_reg_lambda = 0.01
+
+    def _train(self, num_epochs=8, setup=None, **kwargs):
+        """Train a small network. Sets self.model, self.gain (an extra parameter
+        multiplying the inputs), self.gains (its value at every training forward
+        pass) and self.initial_params. Returns train_model's output."""
+        weights = np.zeros((4, 4), dtype=np.float32)
+        weights[1, 0], weights[2, 1], weights[3, 1], weights[3, 2] = 0.5, 0.6, -0.3, 0.4
+        self.model = MultilayeredNetwork(
+            csr_matrix(weights),
+            sensory_indices=[0],
+            num_layers=4,
+            idx_to_group={0: "S", 1: "A", 2: "B", 3: "C"},
+            device=torch.device("cpu"),
+        )
+        inputs = torch.linspace(0.2, 1, 4).view(4, 1, 1).repeat(1, 1, 4)
+        targets = pd.DataFrame(
+            [
+                {"batch": b, "neuron_idx": i, "layer": 3, "value": 0.1 * i + 0.05 * b}
+                for b in range(4)
+                for i in (1, 2, 3)
+            ]
+        )
+        self.gain = torch.nn.Parameter(torch.tensor(1.0))
+        self.gains = []
+
+        def input_transform(x):
+            if torch.is_grad_enabled():
+                self.gains.append(self.gain.item())
+            return x * self.gain
+
+        with training_mode(self.model):  # moves zero biases to their starting value
+            self.initial_params = [p.detach().clone() for p in self._params()]
+        if setup is not None:
+            setup(self.model)
+        return train_model(
+            self.model,
+            inputs,
+            targets,
+            num_epochs=num_epochs,
+            learning_rate=0.5,
+            param_reg_lambda=self.param_reg_lambda,
+            checkpoint_steps=0,
+            extra_parameters=[self.gain],
+            input_transform=input_transform,
+            **kwargs,
+        )
+
+    def _params(self):
+        return [*self.model.parameters(), self.gain]
+
+    def _flat_params(self):
+        return torch.cat([p.detach().flatten() for p in self._params()]).numpy()
+
+    def _activation_loss(self, inputs, targets):
+        with torch.no_grad():
+            out = self.model(inputs * self.gain)
+        pred = out[
+            targets["batch"].values,
+            targets["neuron_idx"].values,
+            targets["layer"].values,
+        ]
+        target = torch.tensor(targets["value"].values, dtype=torch.float32)
+        return ((pred - target) ** 2).mean().item()
+
+    def _reg_loss(self):
+        return self.param_reg_lambda * sum(
+            (p.detach() - p0).abs().mean().item()
+            for p, p0 in zip(self._params(), self.initial_params)
+        )
+
+    def test_without_validation_restores_lowest_total_loss(self):
+        _, history, inputs, _, targets, *_ = self._train(
+            train_fraction=1.0, restore_best=True
+        )
+        best = min(history["loss"])
+        self.assertGreater(history["loss"][-1], 1.1 * best)
+        self.assertEqual(history["best_loss"], best)
+        self.assertEqual(history["best_epoch"], history["loss"].index(best))
+        self.assertGreater(history["best_epoch"], 0)
+        loss = self._activation_loss(inputs, targets) + self._reg_loss()
+        np.testing.assert_allclose(loss, best, rtol=1e-5)
+
+    def test_with_validation_restores_lowest_validation_loss(self):
+        _, history, _, val_inputs, _, val_targets, *_ = self._train(
+            train_fraction=0.5, restore_best=True
+        )
+        best = min(history["val_loss"])
+        self.assertGreater(history["val_loss"][-1], 1.1 * best)
+        self.assertEqual(history["best_loss"], best)
+        self.assertEqual(history["best_epoch"], history["val_loss"].index(best))
+        np.testing.assert_allclose(
+            self._activation_loss(val_inputs, val_targets), best, rtol=1e-5
+        )
+
+    def test_extra_parameters_are_restored(self):
+        # gains[i] is the value before the step of epoch i
+        for train_fraction, offset in ((1.0, 0), (0.5, 1)):
+            with self.subTest(train_fraction=train_fraction):
+                _, history, *_ = self._train(
+                    train_fraction=train_fraction, restore_best=True
+                )
+                expected = self.gains[history["best_epoch"] + offset]
+                self.assertEqual(self.gain.item(), expected)
+                self.assertNotEqual(expected, self.gains[-1])
+
+    def test_default_returns_last_epoch_parameters(self):
+        """Parameters match those recorded before restore_best was added."""
+        expected = {
+            1.0: [
+                12.6692,
+                9.64583,
+                7.78547,
+                7.54804,
+                2.24388,
+                6.99843,
+                7.08083,
+                5.0,
+                0.33026,
+                2.03325,
+                2.28839,
+                1e-06,
+                0.350052,
+            ],
+            0.5: [
+                12.6837,
+                9.08677,
+                7.48233,
+                8.58368,
+                2.51199,
+                7.135,
+                7.11294,
+                5.0,
+                0.357479,
+                2.38985,
+                2.3284,
+                1e-06,
+                0.181761,
+            ],
+        }
+        for train_fraction, reference in expected.items():
+            for kwargs in ({}, {"restore_best": False}):
+                with self.subTest(train_fraction=train_fraction, kwargs=kwargs):
+                    _, history, *_ = self._train(
+                        train_fraction=train_fraction, **kwargs
+                    )
+                    np.testing.assert_allclose(
+                        self._flat_params(), reference, rtol=1e-3, atol=1e-5
+                    )
+                    self.assertNotIn("best_epoch", history)
+                    self.assertNotIn("best_loss", history)
+
+    def test_skipped_epoch_is_never_best(self):
+        """The epoch with the lowest loss gets an infinite gradient. The next one
+        has the same parameters and loss, and is chosen instead."""
+        _, history, *_ = self._train(train_fraction=1.0, restore_best=True)
+        skipped = history["best_epoch"]
+        backward_passes = []
+
+        def add_hook(model):
+            def hook(grad):
+                backward_passes.append(None)
+                if len(backward_passes) - 1 == skipped:
+                    return torch.full_like(grad, float("inf"))
+                return grad
+
+            model.raw_biases.requires_grad_(True)  # needed to register a hook
+            model.raw_biases.register_hook(hook)
+
+        _, history, *_ = self._train(
+            train_fraction=1.0, restore_best=True, setup=add_hook
+        )
+        self.assertEqual(len(history["loss"]), 7)
+        self.assertEqual(history["best_epoch"], skipped + 1)
+        self.assertEqual(history["loss"].index(history["best_loss"]), skipped)
+
+    def test_no_finite_loss(self):
+        _, history, *_ = self._train(
+            train_fraction=1.0,
+            restore_best=True,
+            activation_loss_fn=lambda pred, target: pred.sum() * float("nan"),
+        )
+        self.assertIsNone(history["best_epoch"])
+        self.assertIsNone(history["best_loss"])
+        for param, param0 in zip(self._params(), self.initial_params):
+            torch.testing.assert_close(param.detach(), param0)
+
+    def test_restored_starting_parameters_satisfy_constraints(self):
+        weights = np.zeros((3, 3), dtype=np.float32)
+        weights[1, 0] = weights[2, 0] = weights[2, 1] = 0.5
+        model = MultilayeredNetwork(
+            csr_matrix(weights),
+            sensory_indices=[0],
+            num_layers=3,
+            idx_to_group={0: "S", 1: "A", 2: "B"},
+            slope_dict={("S", "A"): 1.0, ("S", "B"): 1.0, ("A", "B"): 1.0},
+            incoming_weight_budget=1.0,
+            device=torch.device("cpu"),
+        )
+        with torch.no_grad():
+            model.slope.fill_(100.0)  # above the slope bounds and the budget
+        _, history, *_ = train_model(
+            model,
+            torch.ones(1, 1, 3),
+            pd.DataFrame([{"batch": 0, "neuron_idx": 2, "layer": 2, "value": 0.5}]),
+            num_epochs=3,
+            train_fraction=1.0,
+            checkpoint_steps=0,
+            # only the regularization counts, and it is 0 at the start
+            activation_loss_fn=lambda pred, target: pred.sum() * 0,
+            restore_best=True,
+        )
+        self.assertEqual(history["best_epoch"], 0)
+        self.assertTrue((model.slope <= model.slope_upper_bound).all())
+        row_l1 = model.effective_weights.to_dense().detach().abs().sum(dim=1)
+        self.assertLessEqual(float(row_l1.max()), 1.0 + 1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()
