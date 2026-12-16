@@ -5,6 +5,7 @@ import pandas as pd
 import torch
 from scipy.sparse import coo_matrix
 
+from connectome_interpreter.external_map import load_dataset
 from connectome_interpreter.utils import (
     get_activations,
     modify_coo_matrix,
@@ -96,3 +97,11 @@ class TestGetActivations(unittest.TestCase):
     def test_unsorted_indices_keep_their_rows(self):
         act = get_activations(np.array([[0.3], [0.1], [0.2]]), [30, 10, 20])
         self.assertEqual(act[0], {30: 0.3, 10: 0.1, 20: 0.2})
+
+
+class TestDatasets(unittest.TestCase):
+    def test_each_glomerulus_appears_once_in_dweck_adult_chem(self):
+        # map_to_experiment() would count a repeated glomerulus twice
+        data = load_dataset("Dweck_adult_chem")
+        self.assertTrue(data.index.is_unique)
+        self.assertEqual(data.shape, (36, 116))
