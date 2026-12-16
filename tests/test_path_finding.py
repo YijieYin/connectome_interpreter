@@ -8,6 +8,7 @@ from connectome_interpreter.path_finding import (
     find_xor,
     find_paths_of_length,
     enumerate_paths,
+    find_path_iteratively,
     find_shortest_paths,
     count_paths,
     group_paths,
@@ -1567,3 +1568,42 @@ class TestGroupPaths(unittest.TestCase):
         self.assertAlmostEqual(self.weight_of(out, "A", "B"), 5.0)
         # Own-group b2 holds weight 4
         self.assertAlmostEqual(self.weight_of(out, "A", "b2"), 4.0)
+
+
+class TestLargeIntegerIds(unittest.TestCase):
+    """Ids above 2**53 (e.g. FlyWire root ids) are not exact as floats."""
+
+    root = 720575940600000001
+
+    def _edges(self, middle):
+        a = self.root
+        return pd.DataFrame(
+            {
+                "pre": [a, middle],
+                "post": [a + 1, a + 3],
+                "weight": [0.5, 0.5],
+                "layer": [1, 2],
+            }
+        )
+
+    def test_distinct_ids_do_not_merge(self):
+        df = self._edges(self.root + 2)  # not connected to root + 1
+        self.assertEqual(enumerate_paths(df), [])
+        self.assertEqual(count_paths(df, loop_mode="both"), (0, 0))
+        self.assertEqual(count_paths(df), 0)
+
+    def test_ids_are_returned_exactly(self):
+        a = self.root
+        df = self._edges(a + 1)
+        self.assertEqual(enumerate_paths(df), [[(a, a + 1, 0.5), (a + 1, a + 3, 0.5)]])
+        self.assertEqual(count_paths(df), 1)
+
+
+class TestFindPathIterativelyInput(unittest.TestCase):
+    def test_signed_matrix_is_not_modified(self):
+        inprop = sp.csc_matrix(np.array([[0, -0.5, 0], [0, 0, 0.5], [0, 0, 0]]))
+        before = inprop.toarray()
+        steps = [abs(inprop), abs(inprop @ inprop)]
+        paths = find_path_iteratively(inprop, steps, [0], [2], 2, quiet=True)
+        self.assertEqual(len(paths), 2)
+        np.testing.assert_array_equal(inprop.toarray(), before)

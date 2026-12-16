@@ -310,8 +310,11 @@ def enumerate_paths(
     adj: Dict[int, Dict[Union[str, int], List[Tuple[Union[str, int], float]]]] = (
         defaultdict(lambda: defaultdict(list))
     )
-    for _, row in edgelist.iterrows():
-        adj[row["layer"]][row["pre"]].append((row["post"], row["weight"]))
+    # column by column: iterrows() would cast integer ids to float, which merges
+    # ids above 2**53 (e.g. FlyWire root ids)
+    columns = [edgelist[col].tolist() for col in ("layer", "pre", "post", "weight")]
+    for layer, pre, post, weight in zip(*columns):
+        adj[layer][pre].append((post, weight))
 
     if return_generator:
         # Generator version - yields paths as they are found
@@ -431,7 +434,6 @@ def find_path_iteratively(
             'Have you tried "find_paths_of_length()" instead? About the same speed, no need to pre-load `steps`, and more accurate!'
         )
 
-    inprop_csc.data = np.abs(inprop_csc.data)
     inidx = to_nparray(inidx)
     outidx = to_nparray(outidx)
 
@@ -1739,8 +1741,11 @@ def count_paths(
 
     # Build adjacency
     adj: Dict[int, Dict[Union[str, int], List]] = defaultdict(lambda: defaultdict(list))
-    for _, row in edgelist.iterrows():
-        adj[row["layer"]][row["pre"]].append(row["post"])
+    # column by column: iterrows() can cast integer ids to float, which merges
+    # ids above 2**53 (e.g. FlyWire root ids)
+    columns = [edgelist[col].tolist() for col in ("layer", "pre", "post")]
+    for layer, pre, post in zip(*columns):
+        adj[layer][pre].append(post)
 
     if loop_mode == "both":
         # Compute both counts in a single DFS pass
