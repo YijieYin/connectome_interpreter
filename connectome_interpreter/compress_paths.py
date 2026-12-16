@@ -6,6 +6,7 @@ from typing import List, Optional, Union
 import os
 import gc
 from functools import reduce
+import warnings
 
 # Third-party package imports
 import ipywidgets as widgets
@@ -1303,7 +1304,7 @@ def connectivity_summary(
 
     else:  # return_long
         result = (
-            result[result > display_threshold]
+            result[result.abs() > display_threshold]
             .reset_index()
             .rename(columns={"weight": "value"})
         )
@@ -2716,7 +2717,8 @@ def signed_effective_conn_from_paths(
             False when there are many distinct sources *and* targets.
         idx_to_nt (dict, optional): A dictionary mapping neuron indices
             (values in columns `pre` and `post`) to 1 (excitatory) / -1
-            (inhibitory). Required if `paths` has no 'sign' column. Defaults to None.
+            (inhibitory). Required if `paths` has no 'sign' column. If it has one, that
+            is used instead, with a warning if the two disagree. Defaults to None.
         chunk_size (int, optional): Number of rows to process in each chunk when using
             GPU. Defaults to 2000.
         density_threshold (float, optional): Threshold for converting sparse matrices
@@ -2745,21 +2747,35 @@ def signed_effective_conn_from_paths(
 
     global_ids = _set_local_indices(paths)
 
-    # make sure sign is in the column:
-    if "sign" not in paths.columns:
+    # The signs are not written into `paths`: a later call with another `idx_to_nt`
+    # would otherwise use them instead.
+    if "sign" in paths.columns:
+        signs = paths["sign"]
+        if idx_to_nt is not None:
+            mapped = paths.pre.map(idx_to_nt)
+            n_differ = int((mapped.notna() & (mapped != signs)).sum())
+            if n_differ > 0:
+                warnings.warn(
+                    f"The 'sign' column of paths disagrees with idx_to_nt in "
+                    f"{n_differ} of {len(paths)} rows. The 'sign' column is used; "
+                    "drop it to use idx_to_nt.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+    else:
         if not quiet and any(~paths.pre.isin(idx_to_nt)):
             print(
                 "Warning: some neurons are not in idx_to_nt. Their outputs "
                 "will be ignored"
             )
-        paths.loc[:, ["sign"]] = paths.pre.map(idx_to_nt)
+        signs = paths.pre.map(idx_to_nt)
 
     layers = sorted(paths.layer.unique())
     # channel 0: excitatory, channel 1: inhibitory
     exc, inh = _layered_matmul(
         [
             [
-                _layer_edges(paths[(paths.layer == layer) & (paths.sign == sign)])
+                _layer_edges(paths[(paths.layer == layer) & (signs == sign)])
                 for sign in (1, -1)
             ]
             for layer in layers
@@ -2873,7 +2889,6 @@ def effconn_without_loops(
         chunk_size=chunk_size,
         density_threshold=density_threshold,
         use_gpu=use_gpu,
-        root=root,
     )
 
     # Enumerate paths using generator to identify loop contributions
@@ -2944,8 +2959,6 @@ def effconn_without_loops(
         # Build loop contribution matrix
         loop_data = []
         for (pre, post), weight in loop_contributions.items():
-            if root:
-                weight = weight ** (1 / (max_layer - min_layer + 1))
             loop_data.append({"pre": pre, "post": post, "weight": weight})
 
         loop_df = pd.DataFrame(loop_data)
@@ -2965,8 +2978,6 @@ def effconn_without_loops(
         if min_value < 0:
             if min_value < -1e-6:
                 # Significant negative values - warn user
-                import warnings
-
                 warnings.warn(
                     f"Loop subtraction resulted in significant negative values "
                     f"(min={min_value:.6e}). This may indicate an issue with the "
@@ -2975,6 +2986,17 @@ def effconn_without_loops(
                 )
             # Clip to zero (handles both numerical errors and the warning case)
             effconn_noloop = effconn_noloop.clip(lower=0)
+
+        if root:
+            # What is left of a pair connected only by loops is float32 rounding
+            # error, which the root would blow up (1e-9 ** (1/3) = 1e-3).
+            effconn_noloop = effconn_noloop.where(
+                effconn_noloop > 1e-6 * effconn_total, 0
+            )
+
+    # The root is taken after the subtraction, as roots are not additive
+    if root:
+        effconn_noloop = effconn_noloop ** (1 / paths.layer.nunique())
 
     # Convert to long format if requested
     effconn_noloop_long = effconn_noloop.reset_index().melt(

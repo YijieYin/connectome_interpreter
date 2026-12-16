@@ -1,4 +1,5 @@
 import unittest
+import warnings
 from unittest.mock import patch
 from unittest import skipIf
 import numpy as np
@@ -4334,3 +4335,68 @@ class TestEdgelistInput(unittest.TestCase):
         for func in (connectivity_summary, result_summary):
             with self.subTest(func=func.__name__):
                 self._assert_matches_matrix(func, INIDX, OUTIDX)
+
+
+class TestSignedPathsInput(unittest.TestCase):
+    def test_second_call_uses_its_own_signs(self):
+        paths = pd.DataFrame(
+            {"pre": [0, 1], "post": [1, 2], "weight": [0.5, 0.4], "layer": [1, 2]}
+        )
+        for sign, expected in [(1, (1, 0)), (-1, (0, 1))]:
+            exc, inh = signed_effective_conn_from_paths(
+                paths, wide=False, idx_to_nt={0: sign, 1: 1}, use_gpu=False, quiet=True
+            )
+            self.assertEqual((len(exc), len(inh)), expected)
+        self.assertNotIn("sign", paths.columns)
+
+    def test_warns_if_sign_column_and_idx_to_nt_disagree(self):
+        paths = pd.DataFrame(
+            {"pre": [0, 1], "post": [1, 2], "weight": [0.5, 0.4], "layer": [1, 2]}
+        )
+        paths["sign"] = 1
+        kwargs = dict(wide=False, use_gpu=False, quiet=True)
+        with self.assertWarnsRegex(UserWarning, "1 of 2 rows"):
+            exc, inh = signed_effective_conn_from_paths(
+                paths, idx_to_nt={0: -1, 1: 1}, **kwargs
+            )
+        self.assertEqual((len(exc), len(inh)), (1, 0))  # the column is used
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            signed_effective_conn_from_paths(paths, idx_to_nt={0: 1, 1: 1}, **kwargs)
+
+
+class TestConnectivitySummaryLongSigned(unittest.TestCase):
+    def test_negative_weights_are_kept(self):
+        mat = csc_matrix(np.array([[0, 0.5, -0.4], [0, 0, 1e-5], [0, 0, 0]]))
+        long = connectivity_summary(
+            mat, [0, 1], [1, 2], display_output=False, return_long=True
+        )
+        self.assertEqual(sorted(long["value"]), [-0.4, 0.5])
+
+
+class TestEffconnWithoutLoopsRoot(unittest.TestCase):
+    def test_root_is_taken_after_the_subtraction(self):
+        # a-b-c is loop-free, a-a-c is a loop
+        paths = pd.DataFrame(
+            {
+                "pre": ["a", "a", "b", "a"],
+                "post": ["b", "a", "c", "c"],
+                "weight": [0.5] * 4,
+                "layer": [1, 1, 2, 2],
+            }
+        )
+        out = effconn_without_loops(paths, root=True, use_gpu=False, quiet=True)
+        self.assertAlmostEqual(out.loc["a", "c"], 0.5, places=6)
+
+    def test_pair_connected_only_by_loops_is_zero(self):
+        # both a-a-a-c and a-c-c-c revisit a node; weights are inexact in float32
+        paths = pd.DataFrame(
+            {
+                "pre": ["a", "a", "a", "c", "a", "c"],
+                "post": ["a", "c", "a", "c", "c", "c"],
+                "weight": [0.1, 0.3, 0.7, 0.9, 0.11, 0.13],
+                "layer": [1, 1, 2, 2, 3, 3],
+            }
+        )
+        out = effconn_without_loops(paths, root=True, use_gpu=False, quiet=True)
+        self.assertEqual(out.loc["a", "c"], 0)
