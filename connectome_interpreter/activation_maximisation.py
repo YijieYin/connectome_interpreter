@@ -2304,7 +2304,7 @@ def train_model(
     targets: pd.DataFrame,
     num_epochs: int = 100,
     learning_rate: float = 0.01,
-    param_reg_lambda: float = 0.01,
+    param_reg_lambda: float = 0.001,
     wandb: bool = False,
     wandb_project_name: str = "connectome_interpreter",
     train_fraction: float = 0.8,
@@ -2340,7 +2340,7 @@ def train_model(
         learning_rate (float, optional): Learning rate for the optimizer. Defaults to
             0.01.
         param_reg_lambda (float, optional): Regularization parameter for the model
-            parameters. Defaults to 0.01.
+            parameters. Defaults to 0.001.
         wandb (bool, optional): Whether to use Weights & Biases logging.
         wandb_project_name (str, optional): Project name for wandb.
         train_fraction (float, optional): Fraction of data to use for training.

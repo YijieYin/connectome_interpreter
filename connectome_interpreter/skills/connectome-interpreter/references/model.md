@@ -83,7 +83,7 @@ opt_in, out, act_loss, in_reg, out_reg, snapshots = coin.activation_maximisation
 
 ```python
 coin.train_model(model, inputs, targets_df, num_epochs=100, learning_rate=0.01,
-                 param_reg_lambda=0.01, train_slopes=True, train_biases=True, train_tau=True)
+                 param_reg_lambda=0.001, train_slopes=True, train_biases=True, train_tau=True)
 ```
 - `inputs`: (batch, n_sensory, num_layers). `targets_df` columns `batch`, `neuron_idx`, optional `layer` (timestep; if absent, fit the mean over time), `value`.
 - Fits group-shared slopes, biases, tau, divisive strengths (and pair gains if `slope_dict` has tuple keys). `param_reg_lambda` keeps parameters near initial values. Train/validation split via `train_fraction`; `wandb=True` for logging.
