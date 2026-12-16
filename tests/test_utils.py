@@ -5,7 +5,11 @@ import pandas as pd
 import torch
 from scipy.sparse import coo_matrix
 
-from connectome_interpreter.utils import modify_coo_matrix, pytorch_sparse_to_scipy
+from connectome_interpreter.utils import (
+    get_activations,
+    modify_coo_matrix,
+    pytorch_sparse_to_scipy,
+)
 
 
 class TestPytorchSparseToScipy(unittest.TestCase):
@@ -86,3 +90,9 @@ class TestModifyCooMatrix(unittest.TestCase):
         )
         column_sums = np.array(result.sum(axis=0))[0]
         self.assertAlmostEqual(column_sums[1], 0.0)
+
+
+class TestGetActivations(unittest.TestCase):
+    def test_unsorted_indices_keep_their_rows(self):
+        act = get_activations(np.array([[0.3], [0.1], [0.2]]), [30, 10, 20])
+        self.assertEqual(act[0], {30: 0.3, 10: 0.1, 20: 0.2})

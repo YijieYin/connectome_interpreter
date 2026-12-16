@@ -217,14 +217,16 @@ class _NetworkBase(nn.Module):
                 idx_to_group is not None
             ), "idx_to_group must be provided for divisive normalization."
 
+            group_members = defaultdict(list)
+            for idx, group in idx_to_group.items():
+                group_members[group].append(idx)
+
             pres_indices = []
             posts_indices = []
             for pre, posts in divisive_normalization.items():
-                pre_idx = [idx for idx, group in idx_to_group.items() if group == pre]
+                pre_idx = group_members.get(pre, [])
                 for post in posts:
-                    post_idx = [
-                        idx for idx, group in idx_to_group.items() if group == post
-                    ]
+                    post_idx = group_members.get(post, [])
                     # get all combinations of pre and post indices
                     these_pre, these_post = zip(
                         *[(apre, apost) for apre in pre_idx for apost in post_idx]
@@ -795,7 +797,10 @@ class _NetworkBase(nn.Module):
         lower = self.slope_lower_bound
         upper = self.slope_upper_bound
         if lower is None or upper is None:
-            return torch.clamp(self.slope, min=1e-6)
+            # a tensor floor, so that it is compared in the slope's precision: a
+            # float32 slope on the floor is below a double-precision 1e-6 and
+            # would get no gradient
+            return torch.clamp(self.slope, min=self.slope.new_tensor(1e-6))
         return torch.minimum(torch.maximum(self.slope, lower), upper)
 
     def rescale_slope_update_(self, before_step: torch.Tensor) -> None:
@@ -808,14 +813,15 @@ class _NetworkBase(nn.Module):
 
     def project_parameter_bounds_(self) -> None:
         """Pull the bounded parameters back onto their bounds after an optimizer
-        step: pair-mode slopes onto [lower, upper], tau onto [1, tau_max] (in
-        log space with tau_log_scale). A parameter sitting exactly on a bound
+        step: pair-mode slopes onto [lower, upper], node-mode slopes onto
+        [1e-6, inf), tau onto [1, tau_max] (in log space with
+        tau_log_scale). A parameter sitting exactly on a bound
         still receives its gradient through the clamp in effective_slope /
         effective_tau, so it can move back inside later; one left strictly
         outside the bound would get a zero gradient from then on. The tau
         projection was written by Claude Fable 5.1."""
         with torch.no_grad():
-            if self.slope_is_pairwise:
+            if self.slope is not None:
                 self.slope.copy_(self.effective_slope)
             if self.tau_param is not None:
                 lower, upper = self._tau_param_bounds()
@@ -2613,7 +2619,8 @@ def train_model(
         budget_fire_counts = torch.zeros(n_nodes_total, dtype=torch.long)
         budget_min_scale = torch.ones(n_nodes_total, dtype=torch.float32)
 
-        initial_params = [param.clone() for param in trainable_parameters]
+        # detached: otherwise the gradient of |param - initial| cancels to 0
+        initial_params = [param.detach().clone() for param in trainable_parameters]
 
         # Only used when restore_best is True
         best_loss = float("inf")
@@ -3308,7 +3315,8 @@ def get_gradients(
 ) -> pd.DataFrame:
     """
     Compute gradients of target neurons with regard to monitor neurons, i.e. the rate of
-    change of target neuron activations with respect to monitor neurons.
+    change of target neuron activations (averaged across target neurons, separately for
+    each batch) with respect to monitor neurons.
 
     Args:
         model: MultilayeredNetwork instance.
@@ -3398,7 +3406,9 @@ def get_gradients(
     # autograd.grad would return None. Slice the gradient afterwards instead.
     probes = [layer_acts[L] for L in monitor_layers]
 
-    grads = torch.autograd.grad(target.mean(), probes, allow_unused=True)
+    # target: (target neurons, batch). Sum over batches, so that each batch's
+    # gradient does not depend on how many batches there are.
+    grads = torch.autograd.grad(target.mean(dim=0).sum(), probes, allow_unused=True)
 
     noted_grads = {}
     for layer, g, probe in zip(monitor_layers, grads, probes):
@@ -4141,7 +4151,10 @@ def get_input_activation(
             'time_0', 'time_1', etc. For 3D input, columns are 'batch_name', 'group' and
             'time_0', 'time_1', etc.
     """
-    sensory_indices = to_nparray(sensory_indices)
+    # keep the order, which matches the rows of model_in (a set has none, so sort it)
+    sensory_indices = to_nparray(
+        sensory_indices, unique=isinstance(sensory_indices, set)
+    )
 
     if isinstance(model_in, torch.Tensor):
         model_in = model_in.cpu().detach().numpy()

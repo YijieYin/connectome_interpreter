@@ -863,7 +863,8 @@ def get_activations(
     """
 
     result = {}
-    indices = to_nparray(global_indices)
+    # keep the order, which matches the rows of array (a set has none, so sort it)
+    indices = to_nparray(global_indices, unique=isinstance(global_indices, set))
     if array.shape[0] != len(indices):
         raise ValueError(
             "The length of 'global_indices' should match the number of rows in 'array'."

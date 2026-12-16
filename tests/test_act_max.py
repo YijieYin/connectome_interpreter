@@ -5208,6 +5208,7 @@ class TestRestoreBest(unittest.TestCase):
         np.testing.assert_allclose(loss, best, rtol=1e-5)
 
     def test_with_validation_restores_lowest_validation_loss(self):
+        self.param_reg_lambda = 0  # regularisation keeps the validation loss from rising
         _, history, _, val_inputs, _, val_targets, *_ = self._train(
             train_fraction=0.5, restore_best=True
         )
@@ -5231,7 +5232,9 @@ class TestRestoreBest(unittest.TestCase):
                 self.assertNotEqual(expected, self.gains[-1])
 
     def test_default_returns_last_epoch_parameters(self):
-        """Parameters match those recorded before restore_best was added."""
+        """Parameters match those recorded before restore_best was added (without
+        regularisation)."""
+        self.param_reg_lambda = 0
         expected = {
             1.0: [
                 12.6692,
@@ -5340,6 +5343,85 @@ class TestRestoreBest(unittest.TestCase):
         self.assertTrue((model.slope <= model.slope_upper_bound).all())
         row_l1 = model.effective_weights.to_dense().detach().abs().sum(dim=1)
         self.assertLessEqual(float(row_l1.max()), 1.0 + 1e-5)
+
+
+class TestUnsortedSensoryIndices(unittest.TestCase):
+    def test_get_input_activation(self):
+        out = get_input_activation(np.array([[1.0], [2.0]]), [5, 3], {3: "n3", 5: "n5"})
+        self.assertEqual(dict(zip(out["group"], out["time_0"])), {"n5": 1.0, "n3": 2.0})
+
+
+class TestGradientsAcrossBatchSizes(unittest.TestCase):
+    def test_gradient_does_not_depend_on_batch_size(self):
+        # 0 -> 1 -> 2, 3 (post in rows)
+        weights = np.zeros((4, 4), dtype=np.float32)
+        weights[1, 0], weights[2, 1], weights[3, 1] = 0.5, 0.5, 0.3
+        model = MultilayeredNetwork(
+            csr_matrix(weights), [0], num_layers=3, device=torch.device("cpu")
+        )
+        single = torch.full((1, 1, 3), 0.5)
+
+        def grads(inputs):
+            df = get_gradients(model, inputs, [0], {2: [2, 3]}, device="cpu")
+            return df[df["batch_name"] == "batch_0"].filter(like="time_").to_numpy()
+
+        alone = grads(single)
+        self.assertGreater(np.abs(alone).max(), 0)
+        np.testing.assert_allclose(grads(single.repeat(5, 1, 1)), alone, rtol=1e-5)
+        np.testing.assert_allclose(grads(single[0]), alone, rtol=1e-5)
+
+
+class TestNodeSlopeTraining(unittest.TestCase):
+    def setUp(self):
+        weights = np.array([[0, 0], [1, 0]], dtype=np.float32)
+        self.model = MultilayeredNetwork(
+            csr_matrix(weights),
+            [0],
+            num_layers=3,
+            threshold=0,
+            idx_to_group={0: "s", 1: "a"},
+            slope_dict={"s": 1.0, "a": 1.0},
+            tau_dict={"s": 1.0, "a": 1.0},
+            device=torch.device("cpu"),
+        )
+        self.inputs = torch.ones(1, 1, 3)
+
+    def _fit(self, value, param_reg_lambda, epochs=100):
+        targets = pd.DataFrame(
+            {"batch": [0], "neuron_idx": [1], "layer": [2], "value": [value]}
+        )
+        _, history, *_ = train_model(
+            self.model,
+            self.inputs,
+            targets,
+            num_epochs=epochs,
+            learning_rate=0.05,
+            param_reg_lambda=param_reg_lambda,
+            wandb=False,
+            train_fraction=1.0,
+            train_biases=False,
+            train_tau=False,
+        )
+        return history["activation_loss"]
+
+    def test_regularisation_keeps_parameters_near_their_start(self):
+        start = self.model.slope.detach().clone()
+        initial = copy.deepcopy(self.model.state_dict())
+        self._fit(0.2, param_reg_lambda=0)
+        free = (self.model.slope.detach() - start).abs().max().item()
+        self.model.load_state_dict(initial)
+        self._fit(0.2, param_reg_lambda=100)
+        regularised = (self.model.slope.detach() - start).abs().max().item()
+        self.assertGreater(free, 0.5)
+        self.assertLess(regularised, 0.2 * free)
+
+    def test_slope_on_the_floor_can_recover(self):
+        with torch.no_grad():
+            self.model.slope.fill_(-0.5)
+        self.model.project_parameter_bounds_()
+        self.assertTrue(torch.all(self.model.slope > 0))
+        losses = self._fit(0.9, param_reg_lambda=0)
+        self.assertLess(losses[-1], 0.1 * losses[0])
 
 
 if __name__ == "__main__":
