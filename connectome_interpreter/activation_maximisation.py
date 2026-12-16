@@ -3339,8 +3339,9 @@ def get_gradients(
         checkpoint_steps (int): Number of layers to include in each checkpoint when
             using gradient checkpointing. Adjust based on available memory and model
             size. Defaults to 50.
-        normalize_per_layer (bool): If True, divide each layer's gradient tensor by its
-            own L2 norm before returning. This mitigates exploding/vanishing gradients
+        normalize_per_layer (bool): If True, divide each layer's gradients by their
+            L2 norm over all neurons, separately for each batch, before returning.
+            Gradient magnitudes are then not comparable between batches. This mitigates exploding/vanishing gradients
             across time (early layers can have gradients many orders of magnitude larger
             than late ones when the per-step Jacobian's spectral radius is far from 1).
             With this enabled, cross-layer comparisons reflect the *relative pattern* of
@@ -3416,7 +3417,8 @@ def get_gradients(
             # Only happens if probe layer is at or after target (not upstream)
             g = torch.zeros_like(probe)
         if normalize_per_layer:
-            g = g / (g.norm() + 1e-12)
+            # one norm per batch, so batches do not affect each other
+            g = g / (g.norm(dim=0, keepdim=True) + 1e-12)
         # g shape: (neurons, batch). Select monitor rows NOW (safe — it's a
         # plain tensor op on a detached gradient, no autograd implications).
         noted_grads[layer] = g[monitor_indices, :].detach().cpu()

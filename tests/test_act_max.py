@@ -1518,8 +1518,8 @@ class TestGetGradients(unittest.TestCase):
             )
 
     def test_normalize_per_layer(self):
-        """normalize_per_layer makes each layer's grads unit-norm (before
-        monitor-row selection)."""
+        """normalize_per_layer makes each layer's grads unit-norm in each batch
+        (before monitor-row selection)."""
         monitor = [0, 1, 2, 3]  # monitor all sensory so we see full per-layer norm
         target = {2: [4]}
 
@@ -1539,9 +1539,10 @@ class TestGetGradients(unittest.TestCase):
         # Still: must be finite, non-negative, and no layer should dominate.
         for L in [0, 1, 2]:
             col = f"time_{L}"
-            vals = df[col].to_numpy()
-            self.assertTrue(np.all(np.isfinite(vals)))
-            self.assertTrue(np.linalg.norm(vals) <= 1.0 + 1e-6)
+            for _, batch in df.groupby("batch_name"):
+                vals = batch[col].to_numpy()
+                self.assertTrue(np.all(np.isfinite(vals)))
+                self.assertTrue(np.linalg.norm(vals) <= 1.0 + 1e-6)
 
 
 class TestLinearNetwork(unittest.TestCase):
@@ -5369,6 +5370,40 @@ class TestGradientsAcrossBatchSizes(unittest.TestCase):
         self.assertGreater(np.abs(alone).max(), 0)
         np.testing.assert_allclose(grads(single.repeat(5, 1, 1)), alone, rtol=1e-5)
         np.testing.assert_allclose(grads(single[0]), alone, rtol=1e-5)
+
+    def test_normalized_gradient_does_not_depend_on_other_batches(self):
+        # 0, 1 -> 2 -> 3 (post in rows)
+        weights = np.zeros((4, 4), dtype=np.float32)
+        weights[2, 0], weights[2, 1], weights[3, 2] = 0.3, 0.4, 0.5
+        # tau = 1: activity does not persist, so at layer 0 only neurons 0 and 1 have
+        # a gradient, in the ratio of their weights (3:4)
+        model = MultilayeredNetwork(
+            csr_matrix(weights), [0, 1], num_layers=3, tau=1, device=torch.device("cpu")
+        )
+        # different activity, so the raw gradients differ in size
+        inputs = torch.stack([torch.full((2, 3), 0.2), torch.full((2, 3), 0.9)])
+
+        def grads(inputs, batch, normalize=True):
+            df = get_gradients(
+                model,
+                inputs,
+                [0, 1],
+                {2: [3]},
+                monitor_layers=[0],
+                device="cpu",
+                normalize_per_layer=normalize,
+            )
+            return df[df["batch_name"] == batch]["time_0"].to_numpy()
+
+        raw = [np.linalg.norm(grads(inputs, f"batch_{i}", False)) for i in (0, 1)]
+        self.assertGreater(min(raw), 0)
+        self.assertFalse(np.isclose(raw[0], raw[1], rtol=0.01))
+        for i in (0, 1):
+            together = grads(inputs, f"batch_{i}")
+            np.testing.assert_allclose(together, [0.6, 0.8], rtol=1e-4)
+            np.testing.assert_allclose(
+                together, grads(inputs[i : i + 1], "batch_0"), rtol=1e-5
+            )
 
 
 class TestNodeSlopeTraining(unittest.TestCase):
