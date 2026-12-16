@@ -1426,3 +1426,62 @@ class TestTrainModelIntegration(unittest.TestCase):
         self.assertEqual(calls, [(True, train_b), (False, val_b)] * 2)
         for value in history["val_loss"]:
             self.assertTrue(np.isfinite(value))
+
+
+class TestPersistenceOfAllState(unittest.TestCase):
+    def _assert_round_trip(self, model, activation_function=None):
+        inputs = torch.full((1, 1, 6), 0.5)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "fit.npz"
+            rf.save_fit(path, model)
+            rebuilt = rf.rebuild_network(
+                path, activation_function=activation_function, device=CPU
+            )
+        with torch.no_grad():
+            expected = model(inputs, checkpoint_steps=0)
+            actual = rebuilt(inputs, checkpoint_steps=0)
+        self.assertGreater(float(expected[..., 1:, :].abs().max()), 0.01)
+        np.testing.assert_allclose(actual.numpy(), expected.numpy(), atol=1e-5)
+        return rebuilt
+
+    def test_divisive_normalization(self):
+        # s drives a1, a2 and b; a1 and a2 divisively inhibit b
+        weights = np.zeros((4, 4), dtype=np.float32)
+        weights[1, 0], weights[2, 0], weights[3, 0] = 0.5, 0.3, 0.6
+        weights[3, 1], weights[3, 2] = -0.2, -0.1
+        groups = {0: "s", 1: "a", 2: "a", 3: "b"}
+        for slopes in (
+            {"s": 2.0, "a": 3.0, "b": 4.0},
+            {("s", "a"): 2.0, ("a", "b"): 3.0, ("s", "b"): 1.5},
+        ):
+            for cls in (cin.MultilayeredNetwork, cin.LinearNetwork):
+                with self.subTest(cls=cls.__name__, slopes=slopes):
+                    model = cls(
+                        sps.csr_matrix(weights),
+                        [0],
+                        num_layers=6,
+                        idx_to_group=groups,
+                        slope_dict=slopes,
+                        tau_dict={"s": 1.0, "a": 2.0, "b": 2.0},
+                        divisive_normalization={"a": ["b"]},
+                        divisive_strength=2.0,
+                        device=CPU,
+                    )
+                    rebuilt = self._assert_round_trip(model)
+                    self.assertEqual(rebuilt.divnorm_weights.numel(), 2)
+
+    def test_scalar_tau_and_default_bias(self):
+        def activation(self, x, x_previous=None):
+            return torch.relu(x) / self.tau + self.default_bias
+
+        weights = np.array([[0, 0], [0.5, 0]], dtype=np.float32)
+        model = cin.MultilayeredNetwork(
+            sps.csr_matrix(weights),
+            [0],
+            num_layers=6,
+            tau=3.0,
+            default_bias=0.1,
+            activation_function=activation,
+            device=CPU,
+        )
+        self._assert_round_trip(model, activation)

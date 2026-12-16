@@ -1210,6 +1210,9 @@ def _model_arrays(model) -> dict:
         "model_tanh_steepness": np.asarray(
             float(model.tanh_steepness), dtype=np.float32
         ),
+        # custom activation functions may read these instead of the per-node values
+        "model_tau": np.asarray(float(model.tau), dtype=np.float32),
+        "model_default_bias": np.asarray(float(model.default_bias), dtype=np.float32),
         "model_sensory_input_mode": np.asarray(str(model.sensory_input_mode)),
         "model_tau_max": optional_float(model.tau_max),
         "model_output_clamp_max": optional_float(
@@ -1219,6 +1222,21 @@ def _model_arrays(model) -> dict:
             bool(getattr(model, "output_rectify", False))
         ),
     }
+    if model.divisive_normalization is not None:
+        # these connections are not in effective_weights
+        weights = model.divnorm_weights
+        edge_idx = model.divnorm_slope_edge_indices
+        if model.slope is not None and edge_idx is not None:
+            # fold in the pair slopes, as in effective_weights; -1: no pair slope
+            gain = torch.ones_like(weights)
+            has_slope = edge_idx >= 0
+            gain[has_slope] = model.effective_slope[edge_idx[has_slope]].to(gain.dtype)
+            weights = weights * gain
+        out["model_divnorm_indices"] = model.divnorm_indices.cpu().numpy()
+        out["model_divnorm_weights"] = np32(weights)
+        out["model_divnorm_strength"] = np32(
+            model.divisive_strength[model.edge_pre_param_idx]
+        )
     if model.idx_to_group is not None:
         out["model_node_group"] = np.asarray(
             [str(model.idx_to_group[i]) for i in range(n_nodes)]
@@ -1291,10 +1309,24 @@ def rebuild_network(
 
     shape = tuple(int(s) for s in np.asarray(fit["model_weights_shape"]))
     idx = np.asarray(fit["model_weights_indices"])
-    weights = sparse.coo_matrix(
-        (np.asarray(fit["model_weights_values"]), (idx[0], idx[1])), shape=shape
-    ).tocsr()
+    values = np.asarray(fit["model_weights_values"])
     node_names = [f"n{i}" for i in range(shape[0])]
+
+    divnorm_kwargs = {}
+    if "model_divnorm_indices" in fit:
+        # the constructor takes these connections out of the weights again
+        div_idx = np.asarray(fit["model_divnorm_indices"])
+        idx = np.concatenate([idx, div_idx], axis=1)
+        values = np.concatenate([values, np.asarray(fit["model_divnorm_weights"])])
+        pre_to_posts, strengths = {}, {}
+        for post, pre, strength in zip(*div_idx, fit["model_divnorm_strength"]):
+            pre_to_posts.setdefault(node_names[pre], []).append(node_names[post])
+            strengths[node_names[pre]] = float(strength)
+        divnorm_kwargs = dict(
+            divisive_normalization=pre_to_posts, divisive_strength=strengths
+        )
+
+    weights = sparse.coo_matrix((values, (idx[0], idx[1])), shape=shape).tocsr()
 
     def per_node(key):
         return {
@@ -1320,7 +1352,12 @@ def rebuild_network(
         sensory_input_mode=str(fit["model_sensory_input_mode"]),
         activation_function=activation_function,
         device=device,
+        **divnorm_kwargs,
     )
+    # absent from files saved by earlier versions
+    for key in ("tau", "default_bias"):
+        if f"model_{key}" in fit:
+            kwargs[key] = float(fit[f"model_{key}"])
     if str(fit["model_class"]) == "LinearNetwork":
         return LinearNetwork(**kwargs)
     return MultilayeredNetwork(
