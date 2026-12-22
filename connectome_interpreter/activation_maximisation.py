@@ -1115,15 +1115,8 @@ class _NetworkBase(nn.Module):
                     raise ValueError("initial_state length must match the node count.")
                 full_input = full_input.view(-1, 1).expand(-1, batch_size)
             elif full_input.dim() == 2:
-                if batch_size == n_nodes:
-                    # (batch, nodes) and (nodes, batch) are indistinguishable here,
-                    # and guessing wrong silently transposes the initial state.
-                    raise ValueError(
-                        "initial_state is ambiguous when the batch size equals the "
-                        f"node count ({n_nodes}): (batch, nodes) and (nodes, batch) "
-                        "cannot be told apart. Pass a 1-D (nodes,) initial_state, or "
-                        "change the batch size."
-                    )
+                # (batch, nodes), like ``inputs``, is checked first, so it wins
+                # when batch == nodes and the two layouts have the same shape.
                 if full_input.shape == (batch_size, n_nodes):
                     full_input = full_input.t()
                 elif full_input.shape != (n_nodes, batch_size):
@@ -1467,6 +1460,11 @@ class LinearNetwork(_NetworkBase):
                 tensors siblings of a shared parent, which breaks the graph
                 path autograd.grad needs. When True, self.activations is not
                 populated.
+            initial_state (torch.Tensor, optional): Full-network state at
+                t=0, shape (nodes,) (shared by all batch entries), (batch,
+                nodes) or (nodes, batch). When batch == nodes a 2-D state is
+                read as (batch, nodes). Sensory nodes are overwritten by the
+                first input sample. Defaults to zeros.
         """
         if isinstance(inputs, np.ndarray):
             inputs = torch.tensor(inputs, device=self.all_weights.device)
@@ -1986,6 +1984,11 @@ class MultilayeredNetwork(_NetworkBase):
                 tensors siblings of a shared parent, which breaks the graph
                 path autograd.grad needs. When True, self.activations is not
                 populated.
+            initial_state (torch.Tensor, optional): Full-network state at
+                t=0, shape (nodes,) (shared by all batch entries), (batch,
+                nodes) or (nodes, batch). When batch == nodes a 2-D state is
+                read as (batch, nodes). Sensory nodes are overwritten by the
+                first input sample. Defaults to zeros.
         """
         if isinstance(inputs, np.ndarray):
             inputs = torch.tensor(inputs, device=self.all_weights.device)
@@ -2367,7 +2370,7 @@ def train_model(
             ``batch_indices`` was added by Claude Opus 5.5.
         initial_state (torch.Tensor or callable, optional): Initial full-network
             state for each batch. Shape can be (nodes,), (batch, nodes), or
-            (nodes, batch). Sensory nodes are still overwritten by the first
+            (nodes, batch); when batch == nodes, (batch, nodes). Sensory nodes are still overwritten by the first
             input sample. When 2-D, it is split alongside ``inputs`` (same batch
             axis) into per-stimulus train and validation states. Can also be a
             callable ``fn(model) -> state``, which is called at the start of

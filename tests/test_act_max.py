@@ -44,6 +44,35 @@ class TestMultilayeredNetwork(unittest.TestCase):
             self.all_weights, self.sensory_indices, num_layers=self.num_layers
         ).to(self.device)
 
+    def _two_node_model(self):
+        weights = csr_matrix(np.array([[0.5, 0.8], [-0.3, 0.6]], dtype=np.float32))
+        return MultilayeredNetwork(weights, sensory_indices=[0], num_layers=3).to(
+            self.device
+        )
+
+    def test_initial_state_batch_equals_nodes(self):
+        """With batch == nodes, a 2-D initial_state is read as (batch, nodes)."""
+        model = self._two_node_model()
+        inputs = torch.tensor([[[0.2] * 3], [[0.7] * 3]], device=self.device)
+        state = torch.tensor([[0.2, 0.9], [0.6, 0.1]], device=self.device)
+        with torch.no_grad():
+            out = model(inputs, initial_state=state)
+            for b in range(2):
+                single = model(inputs[b : b + 1], initial_state=state[b : b + 1])
+                self.assertTrue(torch.allclose(out[b], single[0]))
+
+    def test_initial_state_layouts_agree(self):
+        """(nodes,), (batch, nodes) and (nodes, batch) give the same result."""
+        model = self._two_node_model()
+        inputs = torch.full((3, 1, 3), 0.4, device=self.device)  # batch 3 != 2 nodes
+        state = torch.tensor([0.3, 0.8], device=self.device)
+        rows = state.expand(3, -1)
+        with torch.no_grad():
+            ref = model(inputs, initial_state=state)
+            self.assertTrue(torch.allclose(ref, model(inputs, initial_state=rows)))
+            self.assertTrue(torch.allclose(ref, model(inputs, initial_state=rows.t())))
+            self.assertFalse(torch.allclose(ref, model(inputs)))
+
     def test_initialization(self):
         # self.assertEqual(self.model.num_layers, self.num_layers)
         # self.assertEqual(len(self.model.sensory_indices), self.num_sensory)
@@ -1798,29 +1827,6 @@ class TestLinearNetwork(unittest.TestCase):
 
         self.assertTrue(torch.allclose(output[0, 0, 0], torch.tensor(3.0)))
         self.assertTrue(torch.allclose(output[0, 1, 0], torch.tensor(1.0)))
-
-    def test_initial_state_square_batch_is_rejected(self):
-        """(batch, nodes) and (nodes, batch) are indistinguishable when equal."""
-        weights = csr_matrix(np.zeros((2, 2), dtype=np.float32))
-        model = LinearNetwork(
-            weights,
-            sensory_indices=[0],
-            num_layers=1,
-            tanh_steepness=1.0,
-            tau=2.0,
-            sensory_input_mode="replace",
-        ).to(self.device)
-
-        inputs = torch.zeros((2, 1, 1), device=self.device)  # batch 2 == 2 nodes
-        with self.assertRaises(ValueError) as ctx:
-            model(inputs, initial_state=torch.zeros((2, 2), device=self.device))
-        self.assertIn("ambiguous", str(ctx.exception))
-
-        # a 1-D initial_state is unambiguous and still accepted
-        output = model(
-            inputs, initial_state=torch.tensor([7.0, 2.0], device=self.device)
-        )
-        self.assertEqual(tuple(output.shape), (2, 2, 1))
 
     def test_output_flags_are_multilayered_only(self):
         """They are honoured only by MultilayeredNetwork, so only it accepts them."""
