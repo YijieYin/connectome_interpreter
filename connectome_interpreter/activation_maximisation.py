@@ -1131,7 +1131,14 @@ class _NetworkBase(nn.Module):
                 )
             full_input = full_input.clone()
 
-        return full_input.scatter(
+        # In "add" mode, sensory input adds to the initial state instead of
+        # replacing it.
+        scatter = (
+            full_input.scatter_add
+            if self.sensory_input_mode == "add" and initial_state is not None
+            else full_input.scatter
+        )
+        return scatter(
             0,
             self.sensory_indices.view(-1, 1).expand(-1, batch_size),
             inputs[:, :, 0].t(),
