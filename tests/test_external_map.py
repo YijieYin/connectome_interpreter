@@ -8,6 +8,7 @@ import pandas as pd
 import plotly.graph_objects as go
 
 from connectome_interpreter.external_map import (
+    _orientation_sides,
     hex_heatmap,
     load_dataset,
     plot_mollweide_projection,
@@ -319,7 +320,8 @@ class TestAutoFigWidth(unittest.TestCase):
     def test_bundled_dataset_keeps_its_default(self):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            fig = hex_heatmap(self.data, dataset="mcns_right")
+            # orientation labels add margins on top of fig_width
+            fig = hex_heatmap(self.data, dataset="mcns_right", orientation_labels=False)
         self.assertEqual(self._width_mm(fig), 260)
 
     def test_two_eye_directory_spans_both_blocks(self):
@@ -336,6 +338,82 @@ class TestAutoFigWidth(unittest.TestCase):
             two_eye = hex_heatmap(data, eyemap_dir=str(directory), which_eye="both")
             bundled = hex_heatmap(data, dataset="mcns_right")
         self.assertGreater(self._width_mm(two_eye), self._width_mm(bundled))
+
+
+class TestOrientationLabels(unittest.TestCase):
+    """hex_heatmap labels its sides from the columns' viewing directions."""
+
+    def setUp(self):
+        self.bundled = load_dataset("Zhao2024")
+        self.data = pd.Series([1.0], index=["0,40"])
+
+    def _labels(self, fig):
+        return {a.text: a for a in fig.layout.annotations}
+
+    def _heatmap(self, **kwargs):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return hex_heatmap(self.data, **kwargs)
+
+    def test_right_eye_sides(self):
+        expected = {
+            "left": "medial",
+            "right": "lateral",
+            "top": "dorsal",
+            "bottom": "ventral",
+        }
+        self.assertEqual(_orientation_sides(self.bundled, "hex1", "hex2"), expected)
+
+    def test_mirrored_eye_keeps_the_sides(self):
+        """A left eye shares the lattice, with azimuth mirrored."""
+        mirrored = self.bundled.assign(y=-self.bundled["y"])
+        self.assertEqual(
+            _orientation_sides(mirrored, "hex1", "hex2"),
+            _orientation_sides(self.bundled, "hex1", "hex2"),
+        )
+
+    def test_no_medial_lateral_for_two_eyes(self):
+        sides = _orientation_sides(self.bundled, "hex1", "hex2", medial_lateral=False)
+        self.assertEqual(set(sides.values()), {"dorsal", "ventral"})
+
+    def test_uniform_directions_give_no_labels(self):
+        flat = self.bundled.assign(x=0.0, y=-1.0, z=0.0)
+        self.assertEqual(_orientation_sides(flat, "hex1", "hex2"), {})
+
+    def test_on_by_default_for_one_eye(self):
+        labels = self._labels(self._heatmap())
+        self.assertEqual(set(labels), {"medial", "lateral", "dorsal", "ventral"})
+
+    def test_can_be_turned_off(self):
+        self.assertEqual(
+            len(self._heatmap(orientation_labels=False).layout.annotations), 0
+        )
+
+    def test_off_by_default_for_both_eyes(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            rows = write_eyemap_dir(directory)
+            data = pd.Series(1.0, index=coords_of(rows["right"], binocular=True))
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                fig = hex_heatmap(data, eyemap_dir=str(directory), which_eye="both")
+        self.assertEqual(len(fig.layout.annotations), 0)
+
+    def test_font_is_configurable(self):
+        fig = self._heatmap(
+            style={"label_font_type": "courier", "label_color": "red"},
+            sizing={"fsize_label_pt": 10},
+        )
+        font = self._labels(fig)["dorsal"].font
+        self.assertEqual((font.family, font.color, font.size), ("courier", "red", 10))
+
+    def test_labels_add_margins_not_plot_area(self):
+        on, off = self._heatmap(), self._heatmap(orientation_labels=False)
+        margin = on.layout.margin
+        self.assertAlmostEqual(on.layout.width - margin.l - margin.r, off.layout.width)
+        self.assertAlmostEqual(
+            on.layout.height - margin.t - margin.b, off.layout.height
+        )
 
 
 class TestWhichEye(unittest.TestCase):

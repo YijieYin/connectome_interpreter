@@ -217,6 +217,84 @@ def _load_local_eyemap(
 _HEX_ASPECT = np.sqrt(3)
 
 
+def _orientation_sides(
+    directions: pd.DataFrame,
+    hex1_col: str,
+    hex2_col: str,
+    medial_lateral: bool = True,
+) -> dict:
+    """
+    Which side of a ``hex_heatmap()`` figure each anatomical direction faces.
+
+    Viewing directions ``x, y, z`` are in the eyemap frame that
+    ``plot_mollweide_projection()`` also assumes: +x frontal, +z dorsal. Lateral
+    is taken as the growing angle from the front in the horizontal plane (so
+    medial is toward the frontal midline, where the Mollweide x is smallest), and
+    dorsal as growing elevation (Mollweide y). Each angle is fitted as a plane
+    over the lattice ``x = hex2 - hex1``, ``y = hex2 + hex1``. The plane's
+    gradient, rescaled by ``_HEX_ASPECT`` into page units, is the direction on
+    the page. Whichever axis points more horizontally goes on left/right, and the
+    other goes on top/bottom.
+
+    Args:
+        directions: Eyemap rows with the hex id pair and ``x, y, z``.
+        hex1_col: Name of the hex1 column to read.
+        hex2_col: Name of the hex2 column to read.
+        medial_lateral: Also place medial/lateral. Off for a two-eye lattice,
+            where the two eyes are mirrored and lateral points both ways.
+
+    Returns:
+        dict: side ('left', 'right', 'top', 'bottom') -> label. An axis the
+        directions do not resolve (fewer than 3 usable rows, or no change across
+        the lattice) is left out.
+    """
+    lattice_x = (directions[hex2_col] - directions[hex1_col]).to_numpy(float)
+    lattice_y = (directions[hex2_col] + directions[hex1_col]).to_numpy(float)
+    vec = directions[["x", "y", "z"]].to_numpy(float)
+    vec = vec / np.linalg.norm(vec, axis=1, keepdims=True)
+
+    def page_gradient(angle):
+        ok = np.isfinite(angle)
+        if ok.sum() < 3:
+            return None
+        design = np.c_[lattice_x[ok], lattice_y[ok], np.ones(ok.sum())]
+        gx, gy, _ = np.linalg.lstsq(design, angle[ok], rcond=None)[0]
+        grad = np.array([gx / _HEX_ASPECT, gy])
+        return grad if np.linalg.norm(grad) > 1e-9 else None
+
+    axes = {}
+    elevation = np.arcsin(np.clip(vec[:, 2], -1, 1))
+    grad = page_gradient(elevation)
+    if grad is not None:
+        axes[("dorsal", "ventral")] = grad
+    if medial_lateral:
+        horizontal = np.hypot(vec[:, 0], vec[:, 1])
+        # Straight up or down has no angle from the front.
+        from_front = np.where(
+            horizontal > 1e-9, np.arctan2(np.abs(vec[:, 1]), vec[:, 0]), np.nan
+        )
+        grad = page_gradient(from_front)
+        if grad is not None:
+            axes[("lateral", "medial")] = grad
+
+    horizontalness = {k: abs(g[0]) / np.linalg.norm(g) for k, g in axes.items()}
+    horizontal_axis = max(horizontalness, key=horizontalness.get, default=None)
+    if len(axes) == 1:
+        # a lone axis goes wherever it points more
+        horizontal_axis = (
+            horizontal_axis if horizontalness[horizontal_axis] >= 0.5**0.5 else None
+        )
+
+    sides = {}
+    for (positive, negative), g in axes.items():
+        if (positive, negative) == horizontal_axis:
+            ends = ("right", "left") if g[0] > 0 else ("left", "right")
+        else:
+            ends = ("top", "bottom") if g[1] > 0 else ("bottom", "top")
+        sides[ends[0]], sides[ends[1]] = positive, negative
+    return sides
+
+
 def _warn_unplaced(
     x_vals, y_vals, background_hex: pd.DataFrame, which_eye: str
 ) -> None:
@@ -350,6 +428,7 @@ def hex_heatmap(
     value_name: str = "weight",
     colorbar: bool = True,
     title: Optional[str] = None,
+    orientation_labels: Optional[bool] = None,
 ) -> go.Figure:
     """
     Generate a hexagonal heat map plot of the data. The index of the data
@@ -366,6 +445,8 @@ def hex_heatmap(
                 - 'font_type': str, default='arial'
                 - 'linecolor': str, default='black'
                 - 'papercolor': str, default='rgba(255,255,255,255)' (white)
+                - 'label_font_type': str, default=``font_type`` - orientation label font
+                - 'label_color': str, default=``linecolor`` - orientation label colour
 
         sizing (Optional[dict]): Dict containing size formatting variables. Possible
             keys are:
@@ -377,6 +458,7 @@ def hex_heatmap(
                 - 'fsize_title_pt': int, default=20 (points) - colorbar title font size
                 - 'fsize_plot_title_pt': int, default=24 (points) - plot title font size
                 - 'title_margin': int, default=50 (pixels) - top margin when title is present
+                - 'fsize_label_pt': int, default=20 (points) - orientation label font size
                 - 'markersize': int, default=18 if dataset='mcns_right', 20 if dataset='fafb_right'
                 - 'ticklen': int, default=15
                 - 'tickwidth': int, default=5
@@ -426,6 +508,17 @@ def hex_heatmap(
             mismatched ``fig_width``/``fig_height`` letterboxes instead of
             shearing. Set False to reproduce figures made before this option.
         title (Optional[str]): Title for the plot. If None, no title is displayed.
+        orientation_labels (Optional[bool]): Default=None, which means on for one
+            eye and off for ``which_eye='both'``. Labels the figure's sides
+            medial/lateral and dorsal/ventral, worked out from the columns'
+            viewing directions (``x, y, z`` in the eyemap, or the bundled
+            'Zhao2024' map without ``eyemap_dir``); see ``_orientation_sides()``.
+            Medial is toward the frontal midline. With 'both' only dorsal/ventral
+            is labelled, since the two mirrored eyes make medial lie between them.
+            The labels sit in margins added to the figure around the plot, so
+            ``fig_width``/``fig_height`` still give the plot's own size. Font via
+            ``style['label_font_type']``, ``style['label_color']`` and
+            ``sizing['fsize_label_pt']``.
 
     Returns:
         fig : go.Figure
@@ -473,6 +566,9 @@ def hex_heatmap(
                 "orientation": "v",
                 "outlinecolor": style["linecolor"],
                 "outlinewidth": sizing["axislinewidth"],
+                # plotly's default x, pushed past a right-hand orientation label
+                "x": 1.02 + label_margin["r"] / plot_width,
+                "xanchor": "left",
                 "thickness": sizing["cbar_thickness"],
                 "len": sizing["cbar_len"],
                 "tickmode": "array",
@@ -517,12 +613,18 @@ def hex_heatmap(
         "linecolor": "black",
         "papercolor": "rgba(255,255,255,255)",
     }
+    if orientation_labels is None:
+        orientation_labels = which_eye != "both"
 
     # load all hex coordinates. Done before the sizing defaults, which need the
     # lattice's extent.
     hex1_col, hex2_col = _hex_columns(which_eye)
     if eyemap_dir is not None:
-        eyemap = _load_local_eyemap(eyemap_dir, which_eye)
+        eyemap = _load_local_eyemap(
+            eyemap_dir,
+            which_eye,
+            extra_cols=("x", "y", "z") if orientation_labels else (),
+        )
         background_hex = pd.DataFrame(
             {
                 "x": eyemap[hex2_col] - eyemap[hex1_col],
@@ -560,6 +662,7 @@ def hex_heatmap(
         "fsize_title_pt": 20,
         "fsize_plot_title_pt": 24,
         "title_margin": 50,
+        "fsize_label_pt": 20,
         "markersize": markersize,
         "ticklen": 15,
         "tickwidth": 5,
@@ -573,6 +676,8 @@ def hex_heatmap(
     if style is not None:
         default_style.update(style)
     style = default_style
+    style.setdefault("label_font_type", style["font_type"])
+    style.setdefault("label_color", style["linecolor"])
 
     if sizing is not None:
         default_sizing.update(sizing)
@@ -611,6 +716,56 @@ def hex_heatmap(
     fsize_plot_title_px = (
         sizing["fsize_plot_title_pt"] * (1 / POINTS_PER_INCH) * pixelsperinch
     )
+    fsize_label_px = sizing["fsize_label_pt"] * (1 / POINTS_PER_INCH) * pixelsperinch
+
+    # Orientation labels sit in margins added around the plot, so the plot area,
+    # and with it the hexagon tiling, is unchanged.
+    label_sides = {}
+    if orientation_labels:
+        if eyemap_dir is not None:
+            directions, dir_hex1, dir_hex2 = eyemap, hex1_col, hex2_col
+        else:
+            # The bundled viewing directions share the bundled lattices' frame.
+            directions, dir_hex1, dir_hex2 = load_dataset("Zhao2024"), "hex1", "hex2"
+        label_sides = _orientation_sides(
+            directions, dir_hex1, dir_hex2, medial_lateral=which_eye != "both"
+        )
+    label_pad = 1.6 * fsize_label_px
+    label_margin = {
+        m: label_pad if side in label_sides else 0
+        for m, side in (("l", "left"), ("r", "right"), ("t", "top"), ("b", "bottom"))
+    }
+    plot_width = area_width
+    plot_height = area_height
+    area_width += label_margin["l"] + label_margin["r"]
+    area_height += label_margin["t"] + label_margin["b"]
+    # Anchored on the lattice's edge hexagons, then shifted out past them, so
+    # the labels hug the lattice even when `equal_aspect` letterboxes it.
+    x_lo, x_hi = background_hex["x"].min(), background_hex["x"].max()
+    y_lo, y_hi = background_hex["y"].min(), background_hex["y"].max()
+    x_mid, y_mid = (x_lo + x_hi) / 2, (y_lo + y_hi) / 2
+    shift = sizing["markersize"] / 2 + 4
+    label_anchor = {
+        "left": dict(x=x_lo, y=y_mid, xanchor="right", xshift=-shift, textangle=-90),
+        "right": dict(x=x_hi, y=y_mid, xanchor="left", xshift=shift, textangle=-90),
+        "top": dict(x=x_mid, y=y_hi, yanchor="bottom", yshift=shift),
+        "bottom": dict(x=x_mid, y=y_lo, yanchor="top", yshift=-shift),
+    }
+    label_annotations = [
+        dict(
+            text=text,
+            xref="x",
+            yref="y",
+            showarrow=False,
+            font=dict(
+                size=fsize_label_px,
+                family=style["label_font_type"],
+                color=style["label_color"],
+            ),
+            **label_anchor[side],
+        )
+        for side, text in label_sides.items()
+    ]
 
     # Get global min and max for consistent color scale
     # minimum of 0 and df.values.min()
@@ -623,6 +778,20 @@ def hex_heatmap(
     # Symbol number to choose to plot hexagons
     symbol_number = 15
 
+    def plot_title(height):
+        """The title, centred in its own margin above any top label."""
+        if not title:
+            return None
+        return dict(
+            text=title,
+            x=0.5,
+            xanchor="center",
+            y=1 - top_margin / 2 / height,
+            yref="container",
+            yanchor="middle",
+            font=dict(size=fsize_plot_title_px, family=style["font_type"]),
+        )
+
     # initiate plot
     fig = go.Figure()
     top_margin = sizing["title_margin"] if title else 0
@@ -630,19 +799,17 @@ def hex_heatmap(
         autosize=False,
         height=area_height,
         width=area_width,
-        margin={"l": 0, "r": 0, "b": 0, "t": top_margin, "pad": 0},
+        margin={
+            "l": label_margin["l"],
+            "r": label_margin["r"],
+            "b": label_margin["b"],
+            "t": top_margin + label_margin["t"],
+            "pad": 0,
+        },
         paper_bgcolor=style["papercolor"],
         plot_bgcolor=style["papercolor"],
-        title=(
-            dict(
-                text=title,
-                x=0.5,
-                xanchor="center",
-                font=dict(size=fsize_plot_title_px, family=style["font_type"]),
-            )
-            if title
-            else None
-        ),
+        title=plot_title(area_height),
+        annotations=label_annotations,
     )
     # scaleanchor/scaleratio is what keeps the hexagons regular; see
     # `equal_aspect` in the docstring.
@@ -689,24 +856,15 @@ def hex_heatmap(
             height=area_height,
             width=area_width,
             margin={
-                "l": 0,
-                "r": 0,
-                "b": slider_height,
-                "t": top_margin,
+                "l": label_margin["l"],
+                "r": label_margin["r"],
+                "b": slider_height + label_margin["b"],
+                "t": top_margin + label_margin["t"],
                 "pad": 0,
             },  # Add bottom margin for slider
             paper_bgcolor=style["papercolor"],
             plot_bgcolor=style["papercolor"],
-            title=(
-                dict(
-                    text=title,
-                    x=0.5,
-                    xanchor="center",
-                    font=dict(size=fsize_plot_title_px, family=style["font_type"]),
-                )
-                if title
-                else None
-            ),
+            title=plot_title(area_height),
             sliders=[
                 {
                     "active": 0,
@@ -718,7 +876,8 @@ def hex_heatmap(
                     "pad": {"b": 10, "t": 0},  # Adjusted padding
                     "len": 0.9,
                     "x": 0.1,
-                    "y": 0,  # Move slider below plot
+                    # below the plot and any bottom label
+                    "y": -label_margin["b"] / (plot_height - top_margin),
                     "steps": [],
                 }
             ],
