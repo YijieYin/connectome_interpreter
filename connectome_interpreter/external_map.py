@@ -498,6 +498,9 @@ def hex_heatmap(
             lobes share one ``hex1``/``hex2`` numbering and would otherwise
             collapse onto each other. Points landing off the resulting lattice
             are drawn but warned about, which is what catches a frame mismatch.
+            'left' is drawn with x mirrored, so its medial side is on the right,
+            as in 'both' and ``plot_mollweide_projection()``; ``df``'s index
+            and the hover text stay in the unmirrored ``hex1``/``hex2`` frame.
             Only 'right' is valid without ``eyemap_dir``: the bundled datasets
             cover the right optic lobe only.
         equal_aspect (bool): Default=True. Lock the x axis to sqrt(3) times the
@@ -515,6 +518,7 @@ def hex_heatmap(
             'Zhao2024' map without ``eyemap_dir``); see ``_orientation_sides()``.
             Medial is toward the frontal midline. With 'both' only dorsal/ventral
             is labelled, since the two mirrored eyes make medial lie between them.
+            Click "orientation" in the legend to hide or show the labels.
             The labels sit in margins added to the figure around the plot, so
             ``fig_width``/``fig_height`` still give the plot's own size. Font via
             ``style['label_font_type']``, ``style['label_color']`` and
@@ -595,7 +599,7 @@ def hex_heatmap(
             y=y_vals,
             mode="markers",
             marker_symbol=symbol_number,
-            customdata=np.stack([x_vals, y_vals, aseries.values], axis=-1),
+            customdata=np.stack([x_index, y_vals, aseries.values], axis=-1),
             hovertemplate="x: %{customdata[0]}<br>y: %{customdata[1]}<br>%{text}: %{customdata[2]:.4f}",
             text=[value_name] * len(aseries),
             marker=marker_config,
@@ -619,6 +623,11 @@ def hex_heatmap(
     # load all hex coordinates. Done before the sizing defaults, which need the
     # lattice's extent.
     hex1_col, hex2_col = _hex_columns(which_eye)
+    # Mirror a lone left eye, as hex1b/hex2b do for 'both', so medial is on the
+    # right. Swapping hex1/hex2 negates x = hex2 - hex1 and leaves y alone.
+    mirror_x = which_eye == "left"
+    if mirror_x:
+        hex1_col, hex2_col = hex2_col, hex1_col
     if eyemap_dir is not None:
         eyemap = _load_local_eyemap(
             eyemap_dir,
@@ -730,42 +739,51 @@ def hex_heatmap(
         label_sides = _orientation_sides(
             directions, dir_hex1, dir_hex2, medial_lateral=which_eye != "both"
         )
-    label_pad = 1.6 * fsize_label_px
-    label_margin = {
-        m: label_pad if side in label_sides else 0
-        for m, side in (("l", "left"), ("r", "right"), ("t", "top"), ("b", "bottom"))
-    }
+    # Trace text cannot be rotated, so the side labels need room for their width.
+    label_margin = {"l": 0.0, "r": 0.0, "t": 0.0, "b": 0.0}
+    for side, text in label_sides.items():
+        label_margin[side[0]] = fsize_label_px * (
+            0.6 * len(text) if side in ("left", "right") else 1.6
+        )
     plot_width = area_width
     plot_height = area_height
     area_width += label_margin["l"] + label_margin["r"]
     area_height += label_margin["t"] + label_margin["b"]
-    # Anchored on the lattice's edge hexagons, then shifted out past them, so
-    # the labels hug the lattice even when `equal_aspect` letterboxes it.
+    # Anchored on the lattice's edge hexagons, so the labels hug the lattice even
+    # when `equal_aspect` letterboxes it. They are a trace rather than annotations
+    # because only traces get a legend entry, which is what toggles them.
     x_lo, x_hi = background_hex["x"].min(), background_hex["x"].max()
     y_lo, y_hi = background_hex["y"].min(), background_hex["y"].max()
     x_mid, y_mid = (x_lo + x_hi) / 2, (y_lo + y_hi) / 2
-    shift = sizing["markersize"] / 2 + 4
     label_anchor = {
-        "left": dict(x=x_lo, y=y_mid, xanchor="right", xshift=-shift, textangle=-90),
-        "right": dict(x=x_hi, y=y_mid, xanchor="left", xshift=shift, textangle=-90),
-        "top": dict(x=x_mid, y=y_hi, yanchor="bottom", yshift=shift),
-        "bottom": dict(x=x_mid, y=y_lo, yanchor="top", yshift=-shift),
+        "left": (x_lo, y_mid, "middle left"),
+        "right": (x_hi, y_mid, "middle right"),
+        "top": (x_mid, y_hi, "top center"),
+        "bottom": (x_mid, y_lo, "bottom center"),
     }
-    label_annotations = [
-        dict(
-            text=text,
-            xref="x",
-            yref="y",
-            showarrow=False,
-            font=dict(
-                size=fsize_label_px,
-                family=style["label_font_type"],
-                color=style["label_color"],
-            ),
-            **label_anchor[side],
+
+    def label_trace():
+        """All orientation labels as one text trace, so one legend entry."""
+        x, y, textposition = zip(*(label_anchor[side] for side in label_sides))
+        return go.Scatter(
+            x=x,
+            y=y,
+            text=list(label_sides.values()),
+            name="orientation",
+            textposition=textposition,
+            mode="markers+text",
+            # Invisible hexagon-sized markers push the text clear of the edge
+            # hexagons.
+            marker={"size": sizing["markersize"], "color": "rgba(0,0,0,0)"},
+            textfont={
+                "size": fsize_label_px,
+                "family": style["label_font_type"],
+                "color": style["label_color"],
+            },
+            cliponaxis=False,
+            hoverinfo="skip",
+            showlegend=True,
         )
-        for side, text in label_sides.items()
-    ]
 
     # Get global min and max for consistent color scale
     # minimum of 0 and df.values.min()
@@ -809,7 +827,20 @@ def hex_heatmap(
         paper_bgcolor=style["papercolor"],
         plot_bgcolor=style["papercolor"],
         title=plot_title(area_height),
-        annotations=label_annotations,
+        # In the plot's top right corner, which a round lattice leaves empty, so
+        # the legend takes no room from the plot.
+        legend={
+            "x": 1,
+            "xanchor": "right",
+            "y": 1,
+            "yanchor": "top",
+            "bgcolor": "rgba(0,0,0,0)",
+            "font": {
+                "size": 0.6 * fsize_label_px,
+                "family": style["label_font_type"],
+                "color": style["label_color"],
+            },
+        },
     )
     # scaleanchor/scaleratio is what keeps the hexagons regular; see
     # `equal_aspect` in the docstring.
@@ -828,7 +859,8 @@ def hex_heatmap(
     # Convert index values (formatted as '-12,34') into separate x and y coordinates
     df = df[(df.index != "nan") & (~df.index.isnull())]
     coords = [tuple(map(float, idx.split(","))) for idx in df.index]
-    x_vals, y_vals = zip(*coords)  # Separate into x and y lists
+    x_index, y_vals = zip(*coords)  # Separate into x and y lists
+    x_vals = tuple(-x for x in x_index) if mirror_x else x_index
 
     # Everything is drawn; columns off the lattice just get no background
     # hexagon, so flag them rather than silently accepting a frame mismatch.
@@ -924,6 +956,11 @@ def hex_heatmap(
     else:
         # raise error
         raise ValueError("df must be a pd.Series or pd.DataFrame")
+
+    # Last, so that slider frames, which redraw the first two traces, leave the
+    # labels as the legend set them.
+    if label_sides:
+        fig.add_trace(label_trace())
 
     return fig
 

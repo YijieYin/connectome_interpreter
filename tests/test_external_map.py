@@ -4,6 +4,7 @@ import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 
@@ -348,7 +349,10 @@ class TestOrientationLabels(unittest.TestCase):
         self.data = pd.Series([1.0], index=["0,40"])
 
     def _labels(self, fig):
-        return {a.text: a for a in fig.layout.annotations}
+        """Each label's (x, y), from the one trace that has a legend entry."""
+        traces = [t for t in fig.data if t.showlegend]
+        self.assertLessEqual(len(traces), 1)
+        return {text: (x, y) for t in traces for text, x, y in zip(t.text, t.x, t.y)}
 
     def _heatmap(self, **kwargs):
         with warnings.catch_warnings():
@@ -385,9 +389,7 @@ class TestOrientationLabels(unittest.TestCase):
         self.assertEqual(set(labels), {"medial", "lateral", "dorsal", "ventral"})
 
     def test_can_be_turned_off(self):
-        self.assertEqual(
-            len(self._heatmap(orientation_labels=False).layout.annotations), 0
-        )
+        self.assertEqual(self._labels(self._heatmap(orientation_labels=False)), {})
 
     def test_off_by_default_for_both_eyes(self):
         with TemporaryDirectory() as tmp:
@@ -397,15 +399,51 @@ class TestOrientationLabels(unittest.TestCase):
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
                 fig = hex_heatmap(data, eyemap_dir=str(directory), which_eye="both")
-        self.assertEqual(len(fig.layout.annotations), 0)
+        self.assertEqual(self._labels(fig), {})
 
     def test_font_is_configurable(self):
         fig = self._heatmap(
             style={"label_font_type": "courier", "label_color": "red"},
             sizing={"fsize_label_pt": 10},
         )
-        font = self._labels(fig)["dorsal"].font
+        font = fig.data[-1].textfont
         self.assertEqual((font.family, font.color, font.size), ("courier", "red", 10))
+
+    def test_slider_frames_leave_the_labels_alone(self):
+        """Frames redraw traces 0 and 1, so labels hidden in the legend stay so."""
+        self.data = pd.DataFrame({"a": [1.0], "b": [2.0]}, index=["0,40"])
+        fig = self._heatmap()
+        self.assertEqual([t.name for t in fig.data[:2]], [None, None])
+        self.assertEqual(len(self._labels(fig)), 4)
+        self.assertTrue(all(len(frame.data) == 2 for frame in fig.frames))
+
+    def test_left_eye_has_medial_on_the_right(self):
+        """The left eye is mirrored; hover keeps the index's own coordinates."""
+        # azimuth grows from the front with x = hex2 - hex1, elevation with y
+        rows = []
+        for x, y in [(0, 40), (1, 41), (2, 40), (1, 39), (3, 41)]:
+            azimuth, elevation = np.radians(30 + 20 * x), np.radians(10 * (y - 40))
+            rows.append(
+                {
+                    "hex1": (y - x) // 2,
+                    "hex2": (y + x) // 2,
+                    "x": np.cos(elevation) * np.cos(azimuth),
+                    "y": np.cos(elevation) * np.sin(azimuth),
+                    "z": np.sin(elevation),
+                }
+            )
+        self.data = pd.Series([1.0, 2.0], index=["0,40", "3,41"])
+        with TemporaryDirectory() as tmp:
+            for side in ("left", "right"):
+                pd.DataFrame(rows).to_csv(Path(tmp) / f"{side}.csv", index=False)
+            left = self._heatmap(eyemap_dir=tmp, which_eye="left")
+            right = self._heatmap(eyemap_dir=tmp, which_eye="right")
+        self.assertEqual(list(right.data[1].x), [0, 3])
+        self.assertEqual(list(left.data[1].x), [0, -3])
+        self.assertEqual([c[0] for c in left.data[1].customdata], [0, 3])
+        for fig, sign in ((right, 1), (left, -1)):
+            labels = self._labels(fig)
+            self.assertLess(sign * labels["medial"][0], sign * labels["lateral"][0])
 
     def test_labels_add_margins_not_plot_area(self):
         on, off = self._heatmap(), self._heatmap(orientation_labels=False)
